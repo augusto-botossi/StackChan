@@ -63,7 +63,7 @@ static esp_err_t OnEvent(esp_http_client_event_t* e)
     return ESP_OK;
 }
 
-static void ProbeOnce(int n, bool tls, bool bulk = false)
+static bool ProbeOnce(int n, bool tls, bool bulk = false)
 {
     static const char* body =
         R"({"system_instruction":{"parts":[{"text":"You are Becky, a small desk robot. Answer in one or two short spoken sentences."}]},)"
@@ -77,7 +77,7 @@ static void ProbeOnce(int n, bool tls, bool bulk = false)
         cfg.method = HTTP_METHOD_POST;
         cfg.crt_bundle_attach = esp_crt_bundle_attach;
     } else if (bulk) {
-        cfg.url = "http://speedtest.tele2.net/1MB.zip";   // plain HTTP, we only read the first 300 KB
+        cfg.url = "http://deb.debian.org/debian/ls-lR.gz";   // plain HTTP (CDN), we only read the first 300 KB
         cfg.method = HTTP_METHOD_GET;
     } else {
         cfg.url = "http://connectivitycheck.gstatic.com/generate_204";
@@ -110,10 +110,12 @@ static void ProbeOnce(int n, bool tls, bool bulk = false)
              s_t_first_data ? (long)((s_t_first_data - t0) / 1000) : -1,
              (long)((t1 - t0) / 1000), (unsigned)s_len);
     if (tls) ESP_LOGI(TAG, "reply: %.120s", s_buf);
-    if (err != ESP_OK || (tls && status != 200)) {
+    const bool ok = (err == ESP_OK) && (!tls || status == 200);
+    if (!ok) {
         ESP_LOGW(TAG, "FALLBACK after %ld ms: \"I can't reach the assistant right now.\"",
                  (long)((t1 - t0) / 1000));
     }
+    return ok;
 }
 
 struct PinArg {
@@ -156,7 +158,15 @@ static void ProbeTask(void*)
 
     s_phase = "E_http_bulk_no_tls";
     ESP_LOGI(TAG, "==== PHASE E: 10 plain HTTP downloads of 300 KB (sustained radio traffic, no TLS) ====");
-    for (int i = 1; i <= 10; i++) { ProbeOnce(i, false, true); vTaskDelay(pdMS_TO_TICKS(6000)); }
+    int bulk_fail = 0;
+    for (int i = 1; i <= 10; i++) {
+        bulk_fail = ProbeOnce(i, false, true) ? 0 : bulk_fail + 1;
+        if (bulk_fail >= 3) {
+            ESP_LOGW(TAG, "phase E: 3 failures in a row, skipping the rest (endpoint unreachable?)");
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(6000));
+    }
 
     int8_t orig_tx = 0;
     esp_wifi_get_max_tx_power(&orig_tx);
