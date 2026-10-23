@@ -73,6 +73,11 @@ static void ProbeOnce(int n)
              s_t_first_data ? (long)((s_t_first_data - t0) / 1000) : -1,
              (long)((t1 - t0) / 1000), (unsigned)s_len);
     ESP_LOGI(TAG, "reply: %.200s", s_buf);
+    if (err != ESP_OK || status != 200) {
+        // Cloud mode would speak this fixed sentence (never the model).
+        ESP_LOGW(TAG, "FALLBACK after %ld ms: \"I can't reach the assistant right now.\"",
+                 (long)((t1 - t0) / 1000));
+    }
 }
 
 static void ProbeTask(void*)
@@ -80,7 +85,9 @@ static void ProbeTask(void*)
     LogHeap("before wifi");
     GetHAL().startNetwork([](std::string_view msg) { ESP_LOGI(TAG, "net: %.*s", (int)msg.size(), msg.data()); });
     LogHeap("after wifi");
-    for (int i = 1; i <= 10; i++) {
+    // Loss test: 30 runs, 6 s apart (about 3 minutes). Switch the router or hotspot OFF
+    // somewhere in the middle, wait a few runs, then switch it ON again.
+    for (int i = 1; i <= 30; i++) {
         ProbeOnce(i);
         vTaskDelay(pdMS_TO_TICKS(6000));
     }
