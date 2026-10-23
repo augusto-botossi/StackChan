@@ -63,7 +63,7 @@ static esp_err_t OnEvent(esp_http_client_event_t* e)
     return ESP_OK;
 }
 
-static bool ProbeOnce(int n, bool tls, bool bulk = false)
+static bool ProbeOnce(int n, bool tls, bool bulk = false, int timeout_ms = 10000)
 {
     static const char* body =
         R"({"system_instruction":{"parts":[{"text":"You are Becky, a small desk robot. Answer in one or two short spoken sentences."}]},)"
@@ -84,7 +84,7 @@ static bool ProbeOnce(int n, bool tls, bool bulk = false)
         cfg.method = HTTP_METHOD_GET;
     }
     cfg.event_handler = OnEvent;
-    cfg.timeout_ms = 10000;
+    cfg.timeout_ms = timeout_ms;
 
     ESP_LOGI(TAG, "---- run %d phase=%s core=%d ----", n, s_phase, xPortGetCoreID());
     LogHeap("before");
@@ -110,6 +110,7 @@ static bool ProbeOnce(int n, bool tls, bool bulk = false)
              s_t_first_data ? (long)((s_t_first_data - t0) / 1000) : -1,
              (long)((t1 - t0) / 1000), (unsigned)s_len);
     if (tls) ESP_LOGI(TAG, "reply: %.120s", s_buf);
+    if (tls && status != 200 && s_len > 0) ESP_LOGW(TAG, "error body: %.300s", s_buf);
     const bool ok = (err == ESP_OK) && (!tls || status == 200);
     if (!ok) {
         ESP_LOGW(TAG, "FALLBACK after %ld ms: \"I can't reach the assistant right now.\"",
@@ -152,32 +153,28 @@ static void ProbeTask(void*)
     ESP_LOGI(TAG, "==== PHASE A: Wi-Fi idle for 15 s ====");
     vTaskDelay(pdMS_TO_TICKS(15000));
 
-    s_phase = "B_tls_unpinned";
-    ESP_LOGI(TAG, "==== PHASE B: 10 TLS calls, unpinned task ====");
-    for (int i = 1; i <= 10; i++) { ProbeOnce(i, true); vTaskDelay(pdMS_TO_TICKS(6000)); }
-
-    s_phase = "E_http_bulk_no_tls";
-    ESP_LOGI(TAG, "==== PHASE E: 10 plain HTTP downloads of 300 KB (sustained radio traffic, no TLS) ====");
-    int bulk_fail = 0;
-    for (int i = 1; i <= 10; i++) {
-        bulk_fail = ProbeOnce(i, false, true) ? 0 : bulk_fail + 1;
-        if (bulk_fail >= 3) {
-            ESP_LOGW(TAG, "phase E: 3 failures in a row, skipping the rest (endpoint unreachable?)");
-            break;
+    // Alternate blocks: Wi-Fi power save ON (default) vs OFF, 5 calls each, 4 s timeout + one retry.
+    for (int round = 1; round <= 2; round++) {
+        for (int ps_off = 0; ps_off <= 1; ps_off++) {
+            esp_wifi_set_ps(ps_off ? WIFI_PS_NONE : WIFI_PS_MIN_MODEM);
+            s_phase = ps_off ? "G_ps_off" : "B_ps_on";
+            wifi_ap_record_t ap = {};
+            esp_wifi_sta_get_ap_info(&ap);
+            ESP_LOGI(TAG, "==== BLOCK round %d: Wi-Fi power save %s, RSSI %d, 5 TLS calls (4 s timeout + 1 retry) ====",
+                     round, ps_off ? "OFF" : "ON", (int)ap.rssi);
+            vTaskDelay(pdMS_TO_TICKS(2000));
+            for (int i = 1; i <= 5; i++) {
+                int64_t t0 = esp_timer_get_time();
+                bool ok = ProbeOnce(i, true, false, 4000);
+                int attempts = 1;
+                if (!ok) { ok = ProbeOnce(i, true, false, 4000); attempts = 2; }
+                ESP_LOGI(TAG, "RESULT %s round %d call %d: %s after %d attempt(s), %ld ms total",
+                         s_phase, round, i, ok ? "OK" : "FAILED", attempts, (long)((esp_timer_get_time() - t0) / 1000));
+                vTaskDelay(pdMS_TO_TICKS(6000));
+            }
         }
-        vTaskDelay(pdMS_TO_TICKS(6000));
     }
-
-    int8_t orig_tx = 0;
-    esp_wifi_get_max_tx_power(&orig_tx);
-    wifi_ap_record_t ap = {};
-    esp_wifi_sta_get_ap_info(&ap);
-    ESP_LOGI(TAG, "Wi-Fi max TX power was %d (0.25 dBm units), RSSI %d", (int)orig_tx, (int)ap.rssi);
-    esp_wifi_set_max_tx_power(44);   // about 11 dBm
-    s_phase = "F_tls_low_txpower";
-    ESP_LOGI(TAG, "==== PHASE F: 10 TLS calls with Wi-Fi TX power lowered to 44 (about 11 dBm) ====");
-    for (int i = 1; i <= 10; i++) { ProbeOnce(i, true); vTaskDelay(pdMS_TO_TICKS(6000)); }
-    esp_wifi_set_max_tx_power(orig_tx);
+    esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
 
     s_phase = "done";
     s_monitor_run = false;
