@@ -10,6 +10,7 @@
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "esp_log.h"
+#include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "hal/hal.h"
@@ -62,7 +63,7 @@ static esp_err_t OnEvent(esp_http_client_event_t* e)
     return ESP_OK;
 }
 
-static void ProbeOnce(int n, bool tls)
+static void ProbeOnce(int n, bool tls, bool bulk = false)
 {
     static const char* body =
         R"({"system_instruction":{"parts":[{"text":"You are Becky, a small desk robot. Answer in one or two short spoken sentences."}]},)"
@@ -75,6 +76,9 @@ static void ProbeOnce(int n, bool tls)
         cfg.url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent";
         cfg.method = HTTP_METHOD_POST;
         cfg.crt_bundle_attach = esp_crt_bundle_attach;
+    } else if (bulk) {
+        cfg.url = "http://speedtest.tele2.net/1MB.zip";   // plain HTTP, we only read the first 300 KB
+        cfg.method = HTTP_METHOD_GET;
     } else {
         cfg.url = "http://connectivitycheck.gstatic.com/generate_204";
         cfg.method = HTTP_METHOD_GET;
@@ -86,6 +90,9 @@ static void ProbeOnce(int n, bool tls)
     LogHeap("before");
     int64_t t0 = esp_timer_get_time();
     esp_http_client_handle_t c = esp_http_client_init(&cfg);
+    if (!tls && bulk) {
+        esp_http_client_set_header(c, "Range", "bytes=0-299999");
+    }
     if (tls) {
         esp_http_client_set_header(c, "Content-Type", "application/json");
         esp_http_client_set_header(c, "x-goog-api-key", GEMINI_KEY);
@@ -140,20 +147,27 @@ static void ProbeTask(void*)
     xTaskCreatePinnedToCore(MonitorTask, "lag_mon1", 3072, nullptr, 5, nullptr, 1);
 
     s_phase = "A_idle";
-    ESP_LOGI(TAG, "==== PHASE A: Wi-Fi idle for 30 s ====");
-    vTaskDelay(pdMS_TO_TICKS(30000));
+    ESP_LOGI(TAG, "==== PHASE A: Wi-Fi idle for 15 s ====");
+    vTaskDelay(pdMS_TO_TICKS(15000));
 
     s_phase = "B_tls_unpinned";
     ESP_LOGI(TAG, "==== PHASE B: 10 TLS calls, unpinned task ====");
     for (int i = 1; i <= 10; i++) { ProbeOnce(i, true); vTaskDelay(pdMS_TO_TICKS(6000)); }
 
-    s_phase = "C_tls_core1";
-    ESP_LOGI(TAG, "==== PHASE C: 10 TLS calls, task pinned to core 1 ====");
-    for (int i = 1; i <= 10; i++) { RunPinned(i, true); vTaskDelay(pdMS_TO_TICKS(6000)); }
+    s_phase = "E_http_bulk_no_tls";
+    ESP_LOGI(TAG, "==== PHASE E: 10 plain HTTP downloads of 300 KB (sustained radio traffic, no TLS) ====");
+    for (int i = 1; i <= 10; i++) { ProbeOnce(i, false, true); vTaskDelay(pdMS_TO_TICKS(6000)); }
 
-    s_phase = "D_http_no_tls";
-    ESP_LOGI(TAG, "==== PHASE D: 10 plain HTTP GETs, no TLS ====");
-    for (int i = 1; i <= 10; i++) { ProbeOnce(i, false); vTaskDelay(pdMS_TO_TICKS(6000)); }
+    int8_t orig_tx = 0;
+    esp_wifi_get_max_tx_power(&orig_tx);
+    wifi_ap_record_t ap = {};
+    esp_wifi_sta_get_ap_info(&ap);
+    ESP_LOGI(TAG, "Wi-Fi max TX power was %d (0.25 dBm units), RSSI %d", (int)orig_tx, (int)ap.rssi);
+    esp_wifi_set_max_tx_power(44);   // about 11 dBm
+    s_phase = "F_tls_low_txpower";
+    ESP_LOGI(TAG, "==== PHASE F: 10 TLS calls with Wi-Fi TX power lowered to 44 (about 11 dBm) ====");
+    for (int i = 1; i <= 10; i++) { ProbeOnce(i, true); vTaskDelay(pdMS_TO_TICKS(6000)); }
+    esp_wifi_set_max_tx_power(orig_tx);
 
     s_phase = "done";
     s_monitor_run = false;
