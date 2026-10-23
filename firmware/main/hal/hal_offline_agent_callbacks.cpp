@@ -313,6 +313,8 @@ void Hal::constructAndStartOfflineAgent()
     }
 }
 
+void CloudProbeStart();
+
 void Hal::startOfflineAgent()
 {
     mclog::tagInfo(_tag, "start offline agent");
@@ -345,4 +347,6 @@ void Hal::startOfflineAgent()
             GetHAL().updateOfflineAgent();
         }
     }, "offline_agent_poll", 8192, NULL, 3, NULL);
+
+    CloudProbeStart();  // EXPERIMENT: remove after the feasibility test
 }
