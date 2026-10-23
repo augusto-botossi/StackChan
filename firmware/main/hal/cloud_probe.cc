@@ -73,7 +73,7 @@ static bool ProbeOnce(int n, bool tls, bool bulk = false, int timeout_ms = 10000
     s_len = 0; s_buf[0] = 0; s_t_connected = 0; s_t_first_data = 0;
     esp_http_client_config_t cfg = {};
     if (tls) {
-        cfg.url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent";
+        cfg.url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent";
         cfg.method = HTTP_METHOD_POST;
         cfg.crt_bundle_attach = esp_crt_bundle_attach;
     } else if (bulk) {
