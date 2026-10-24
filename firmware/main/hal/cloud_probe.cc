@@ -14,6 +14,13 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "hal/hal.h"
+#include "mbedtls/ecdsa.h"
+#include "mbedtls/ecdh.h"
+#include "mbedtls/ecp.h"
+#include "mbedtls/entropy.h"
+#include "mbedtls/ctr_drbg.h"
+#include "mbedtls/gcm.h"
+#include "mbedtls/sha256.h"
 #include "secrets.h"
 
 static const char* TAG = "cloud_probe";
@@ -140,6 +147,97 @@ static void RunPinned(int n, bool tls)
     ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(30000));
 }
 
+// Set to 1: no Wi-Fi, no network. Runs TLS-style crypto in timed bursts, so touch / PMIC / BSEC
+// warnings can be matched against burst start/end lines. 0: the original Wi-Fi/TLS probe.
+#define CRYPTO_ONLY_TEST 0
+
+#if CRYPTO_ONLY_TEST
+static mbedtls_ctr_drbg_context s_drbg;
+static mbedtls_entropy_context s_entropy;
+
+// One "handshake-like" unit: ECDSA verify (certificate chain), ECDH (key exchange), hash + AES-GCM (records).
+static void CryptoUnit(mbedtls_ecp_group_id gid, const unsigned char* hash, const unsigned char* sig, size_t slen,
+                       mbedtls_ecdsa_context* key)
+{
+    mbedtls_ecdsa_read_signature(key, hash, 32, sig, slen);
+
+    mbedtls_ecdh_context ecdh;
+    mbedtls_ecdh_init(&ecdh);
+    unsigned char buf[200], shared[80];
+    size_t olen = 0;
+    if (mbedtls_ecdh_setup(&ecdh, gid) == 0 &&
+        mbedtls_ecdh_make_public(&ecdh, &olen, buf, sizeof(buf), mbedtls_ctr_drbg_random, &s_drbg) == 0) {
+        mbedtls_ecdh_read_public(&ecdh, buf, olen);
+        mbedtls_ecdh_calc_secret(&ecdh, &olen, shared, sizeof(shared), mbedtls_ctr_drbg_random, &s_drbg);
+    }
+    mbedtls_ecdh_free(&ecdh);
+}
+
+static void CryptoBursts(const char* name, mbedtls_ecp_group_id gid, int seconds)
+{
+    mbedtls_ecdsa_context key;
+    mbedtls_ecdsa_init(&key);
+    if (mbedtls_ecdsa_genkey(&key, gid, mbedtls_ctr_drbg_random, &s_drbg) != 0) {
+        ESP_LOGE(TAG, "genkey failed for %s", name);
+        return;
+    }
+    unsigned char hash[32], sig[200];
+    size_t slen = 0;
+    memset(hash, 0x5a, sizeof(hash));
+    mbedtls_ecdsa_write_signature(&key, MBEDTLS_MD_SHA256, hash, 32, sig, sizeof(sig), &slen,
+                                  mbedtls_ctr_drbg_random, &s_drbg);
+
+    static unsigned char data[2048], out[2048], tag[16];
+    mbedtls_gcm_context gcm;
+    mbedtls_gcm_init(&gcm);
+    unsigned char k[16] = {1}, iv[12] = {2};
+    mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, k, 128);
+
+    s_phase = name;
+    ESP_LOGI(TAG, "BURST START %s for %d s (continuous crypto, no network)", name, seconds);
+    int64_t t_end = esp_timer_get_time() + (int64_t)seconds * 1000000;
+    int units = 0;
+    while (esp_timer_get_time() < t_end) {
+        CryptoUnit(gid, hash, sig, slen, &key);
+        unsigned char h[32];
+        mbedtls_sha256(data, sizeof(data), h, 0);
+        mbedtls_gcm_crypt_and_tag(&gcm, MBEDTLS_GCM_ENCRYPT, sizeof(data), iv, sizeof(iv), nullptr, 0, data, out,
+                                  sizeof(tag), tag);
+        units++;
+    }
+    ESP_LOGI(TAG, "BURST END   %s: %d handshake-like units", name, units);
+    mbedtls_gcm_free(&gcm);
+    mbedtls_ecdsa_free(&key);
+}
+
+static void CryptoTask(void*)
+{
+    mbedtls_entropy_init(&s_entropy);
+    mbedtls_ctr_drbg_init(&s_drbg);
+    mbedtls_ctr_drbg_seed(&s_drbg, mbedtls_entropy_func, &s_entropy, nullptr, 0);
+    LogHeap("crypto test start");
+
+    xTaskCreatePinnedToCore(MonitorTask, "lag_mon0", 3072, nullptr, 5, nullptr, 0);
+    xTaskCreatePinnedToCore(MonitorTask, "lag_mon1", 3072, nullptr, 5, nullptr, 1);
+
+    s_phase = "idle";
+    ESP_LOGI(TAG, "==== CRYPTO TEST: 15 s idle baseline (Wi-Fi OFF) ====");
+    vTaskDelay(pdMS_TO_TICKS(15000));
+
+    for (int round = 1; round <= 3; round++) {
+        ESP_LOGI(TAG, "==== round %d ====", round);
+        CryptoBursts("P256", MBEDTLS_ECP_DP_SECP256R1, 20);
+        vTaskDelay(pdMS_TO_TICKS(5000));
+        CryptoBursts("P384", MBEDTLS_ECP_DP_SECP384R1, 20);
+        vTaskDelay(pdMS_TO_TICKS(5000));
+    }
+    s_phase = "done";
+    s_monitor_run = false;
+    ESP_LOGI(TAG, "crypto test finished");
+    vTaskDelete(nullptr);
+}
+#endif
+
 static void ProbeTask(void*)
 {
     LogHeap("before wifi");
@@ -184,5 +282,9 @@ static void ProbeTask(void*)
 
 void CloudProbeStart()
 {
-    xTaskCreate(ProbeTask, "cloud_probe", 8192, nullptr, 3, nullptr);
+#if CRYPTO_ONLY_TEST
+    xTaskCreate(CryptoTask, "crypto_test", 8192, nullptr, 1, nullptr);  // prio 1: below env sensor task (2)
+    return;
+#endif
+    xTaskCreate(ProbeTask, "cloud_probe", 8192, nullptr, 1, nullptr);  // prio 1: below sensor tasks (2)
 }
