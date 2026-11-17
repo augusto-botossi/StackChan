@@ -1,0 +1,302 @@
+/*
+ * Becky "Dell brain" client, stage 1. See dell_brain.h.
+ */
+#include "dell_brain.h"
+
+#include <board.h>
+#include <wifi_manager.h>
+#include <cJSON.h>
+#include <esp_heap_caps.h>
+#include <esp_http_client.h>
+#include <esp_log.h>
+#include <esp_timer.h>
+#include <esp_wifi.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+
+#include <memory>
+
+#ifndef DELL_BRAIN_URL
+#define DELL_BRAIN_URL "http://192.168.50.127:8090/ask_text"
+#endif
+
+static const char* TAG = "dell_brain";
+static constexpr size_t kMaxAnswerBytes = 2048;
+
+namespace {
+
+struct RxBuf {
+    std::string data;
+    bool truncated  = false;
+    int64_t t0      = 0;
+    int64_t t_conn  = 0;
+    int64_t t_sent  = 0;
+    int64_t t_first = 0;
+};
+
+esp_err_t OnHttpEvent(esp_http_client_event_t* e)
+{
+    auto* rx = static_cast<RxBuf*>(e->user_data);
+    if (!rx) return ESP_OK;
+    switch (e->event_id) {
+        case HTTP_EVENT_ON_CONNECTED:
+            rx->t_conn = esp_timer_get_time();
+            break;
+        case HTTP_EVENT_HEADERS_SENT:
+            rx->t_sent = esp_timer_get_time();
+            break;
+        case HTTP_EVENT_ON_DATA:
+            if (!rx->t_first) rx->t_first = esp_timer_get_time();
+            if (rx->data.size() + e->data_len <= kMaxAnswerBytes) {
+                rx->data.append(static_cast<const char*>(e->data), e->data_len);
+            } else {
+                rx->truncated = true;
+            }
+            break;
+        default:
+            break;
+    }
+    return ESP_OK;
+}
+
+void AddNum(cJSON* obj, const char* key, double v)
+{
+    if (!std::isnan(v)) cJSON_AddNumberToObject(obj, key, v);
+}
+
+// Returns the request body, or empty string on allocation failure.
+std::string BuildBody(const DellFacts& f, const std::string& question)
+{
+    std::unique_ptr<cJSON, decltype(&cJSON_Delete)> root(cJSON_CreateObject(), cJSON_Delete);
+    if (!root) return {};
+    cJSON_AddStringToObject(root.get(), "question", question.c_str());
+    cJSON* facts = cJSON_AddObjectToObject(root.get(), "facts");
+    if (!facts) return {};
+    if (f.town) cJSON_AddStringToObject(facts, "town", f.town);
+    if (f.country) cJSON_AddStringToObject(facts, "country", f.country);
+    if (f.time) cJSON_AddStringToObject(facts, "time", f.time);
+    AddNum(facts, "temperature_c", f.temperature_c);
+    AddNum(facts, "humidity_pct", f.humidity_pct);
+    AddNum(facts, "co2_ppm", f.co2_ppm);
+    AddNum(facts, "altitude_m", f.altitude_m);
+    AddNum(facts, "lat", f.lat);
+    AddNum(facts, "lon", f.lon);
+    char* raw = cJSON_PrintUnformatted(root.get());
+    if (!raw) return {};
+    std::string out(raw);
+    cJSON_free(raw);
+    return out;
+}
+
+void LogHeap(const char* when)
+{
+    ESP_LOGI(TAG, "%-14s internal free=%u largest=%u min_ever=%u", when,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+}
+
+}  // namespace
+
+DellBrainResult DellBrainAsk(const DellFacts& facts, const std::string& question, std::string& answer,
+                             int timeout_ms)
+{
+    DellBrainResult res;
+    answer.clear();
+
+    const std::string body = BuildBody(facts, question);
+    if (body.empty()) {
+        res.error = "could not build request body";
+        return res;
+    }
+
+    RxBuf rx;
+    esp_http_client_config_t cfg = {};
+    cfg.url                      = DELL_BRAIN_URL;
+    cfg.method                   = HTTP_METHOD_POST;
+    cfg.timeout_ms               = timeout_ms;
+    cfg.event_handler            = OnHttpEvent;
+    cfg.user_data                = &rx;
+    cfg.disable_auto_redirect    = true;
+    cfg.keep_alive_enable        = false;
+
+    const int64_t t0 = esp_timer_get_time();
+    rx.t0            = t0;
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (!client) {
+        res.error = "esp_http_client_init failed";
+        return res;
+    }
+    esp_http_client_set_header(client, "Content-Type", "application/json");
+    esp_http_client_set_post_field(client, body.c_str(), body.size());
+
+    const esp_err_t err = esp_http_client_perform(client);
+    res.http_status     = esp_http_client_get_status_code(client);
+    esp_http_client_cleanup(client);
+    res.total_ms = (int)((esp_timer_get_time() - t0) / 1000);
+    if (rx.t_conn) res.connect_ms = (int)((rx.t_conn - t0) / 1000);
+    if (rx.t_sent) res.sent_ms = (int)((rx.t_sent - t0) / 1000);
+    if (rx.t_first) res.first_data_ms = (int)((rx.t_first - t0) / 1000);
+
+    if (err != ESP_OK) {
+        res.error = esp_err_to_name(err);
+        return res;
+    }
+    if (res.http_status != 200) {
+        res.error  = "HTTP " + std::to_string(res.http_status);
+        answer     = rx.data;  // keep the body: it may explain the error
+        return res;
+    }
+    answer = rx.data;
+    if (rx.truncated) ESP_LOGW(TAG, "answer truncated at %u bytes", (unsigned)kMaxAnswerBytes);
+    res.ok = !answer.empty();
+    if (!res.ok) res.error = "empty answer";
+    return res;
+}
+
+#if DELL_BRAIN_BOOT_TEST
+
+// Bring Wi-Fi up with the saved credentials. Does NOT use Hal::startNetwork(): that call never gives
+// up and opens the app-setup flow on failure. Here we wait a bounded time and just report.
+static bool EnsureWifi(int wait_ms)
+{
+    auto& wifi = WifiManager::GetInstance();
+    if (wifi.IsConnected()) return true;
+
+    auto& board = Board::GetInstance();
+    board.SetNetworkEventCallback([](NetworkEvent event, const std::string& data) {
+        switch (event) {
+            case NetworkEvent::Scanning: ESP_LOGI(TAG, "net: scanning"); break;
+            case NetworkEvent::Connecting: ESP_LOGI(TAG, "net: connecting %s", data.c_str()); break;
+            case NetworkEvent::Connected: ESP_LOGI(TAG, "net: connected %s", data.c_str()); break;
+            case NetworkEvent::Disconnected: ESP_LOGW(TAG, "net: disconnected"); break;
+            case NetworkEvent::WifiConfigModeEnter:
+                ESP_LOGW(TAG, "net: the Wi-Fi manager entered config (hotspot) mode");
+                break;
+            default: break;
+        }
+    });
+    board.StartNetwork();  // asynchronous
+
+    const int64_t t0 = esp_timer_get_time();
+    while (!wifi.IsConnected() && (esp_timer_get_time() - t0) / 1000 < wait_ms) {
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
+    board.SetNetworkEventCallback(nullptr);
+    return wifi.IsConnected();
+}
+
+#if DELL_BRAIN_PS_EXPERIMENT
+// Same call, Wi-Fi power save ON (modem sleep) vs OFF, alternating, to see where the extra time goes.
+// "What time is it?" is answered by the server's code in about 0 ms, so its time is transport only.
+static void RunPowerSaveExperiment(const DellFacts& facts)
+{
+    struct Mode {
+        wifi_ps_type_t ps;
+        const char* name;
+    };
+    const Mode kModes[] = {{WIFI_PS_MIN_MODEM, "PS_ON"}, {WIFI_PS_NONE, "PS_OFF"},
+                           {WIFI_PS_MIN_MODEM, "PS_ON"}, {WIFI_PS_NONE, "PS_OFF"}};
+    constexpr int kCalls = 5;
+    int block = 0;
+    for (const Mode& m : kModes) {
+        block++;
+        esp_wifi_set_ps(m.ps);
+        vTaskDelay(pdMS_TO_TICKS(2000));
+        wifi_ap_record_t ap = {};
+        esp_wifi_sta_get_ap_info(&ap);
+        ESP_LOGI(TAG, "==== block %d: %s, RSSI %d dBm, %d time questions + 1 model question ====", block, m.name,
+                 (int)ap.rssi, kCalls);
+        long sum_total = 0, sum_conn = 0, sum_first = 0;
+        int n_ok = 0, min_total = 100000, max_total = 0;
+        for (int i = 1; i <= kCalls; i++) {
+            std::string a;
+            const DellBrainResult r = DellBrainAsk(facts, "What time is it?", a, 5000);
+            ESP_LOGI(TAG, "%s #%d %s total=%d connect=%d sent=%d first_data=%d ms", m.name, i, r.ok ? "ok" : "FAIL",
+                     r.total_ms, r.connect_ms, r.sent_ms, r.first_data_ms);
+            if (r.ok) {
+                n_ok++;
+                sum_total += r.total_ms;
+                sum_conn += r.connect_ms;
+                sum_first += r.first_data_ms;
+                if (r.total_ms < min_total) min_total = r.total_ms;
+                if (r.total_ms > max_total) max_total = r.total_ms;
+            }
+            vTaskDelay(pdMS_TO_TICKS(3000));
+        }
+        if (n_ok > 0) {
+            ESP_LOGI(TAG, "SUMMARY block %d %s: ok=%d/%d avg total=%ld connect=%ld first_data=%ld min=%d max=%d ms",
+                     block, m.name, n_ok, kCalls, sum_total / n_ok, sum_conn / n_ok, sum_first / n_ok, min_total,
+                     max_total);
+        } else {
+            ESP_LOGW(TAG, "SUMMARY block %d %s: all %d calls failed", block, m.name, kCalls);
+        }
+        std::string a;
+        const DellBrainResult r = DellBrainAsk(facts, "How is the air in here?", a, 5000);
+        ESP_LOGI(TAG, "%s model question %s total=%d connect=%d sent=%d first_data=%d ms answer=\"%s\"", m.name,
+                 r.ok ? "ok" : "FAIL", r.total_ms, r.connect_ms, r.sent_ms, r.first_data_ms, a.c_str());
+        vTaskDelay(pdMS_TO_TICKS(3000));
+    }
+    esp_wifi_set_ps(WIFI_PS_MIN_MODEM);  // back to the default
+    ESP_LOGI(TAG, "power save experiment finished, power save restored to ON");
+}
+#endif
+
+static void BootTestTask(void*)
+{
+    LogHeap("before wifi");
+    const int64_t t0 = esp_timer_get_time();
+    const bool up    = EnsureWifi(30000);
+    ESP_LOGI(TAG, "Wi-Fi %s after %ld ms", up ? "UP" : "NOT connected",
+             (long)((esp_timer_get_time() - t0) / 1000));
+    LogHeap("after wifi");
+    if (!up) {
+        ESP_LOGW(TAG, "stage 1 test skipped: no Wi-Fi (check saved credentials / signal)");
+        vTaskDelete(nullptr);
+        return;
+    }
+    wifi_ap_record_t ap = {};
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) ESP_LOGI(TAG, "RSSI %d dBm", (int)ap.rssi);
+
+    vTaskDelay(pdMS_TO_TICKS(2000));  // let the link settle
+
+    // Fixed test data, same kind of facts ask_becky.ps1 sends.
+    DellFacts facts;
+    facts.town          = "Friedrichsdorf";
+    facts.country       = "Germany";
+    facts.temperature_c = 21.0f;
+    facts.humidity_pct  = 45.0f;
+    facts.co2_ppm       = 450.0f;
+    facts.altitude_m    = 190.0f;
+    facts.lat           = 50.2500;
+    facts.lon           = 8.6400;
+    const std::string question = "How is the air in here?";
+
+    ESP_LOGI(TAG, "POST %s question=\"%s\"", DELL_BRAIN_URL, question.c_str());
+    std::string answer;
+    const DellBrainResult r = DellBrainAsk(facts, question, answer, 5000);
+    if (r.ok) {
+        ESP_LOGI(TAG, "RESULT OK http=%d total=%d connect=%d sent=%d first_data=%d ms answer=\"%s\"", r.http_status,
+                 r.total_ms, r.connect_ms, r.sent_ms, r.first_data_ms, answer.c_str());
+    } else {
+        ESP_LOGW(TAG, "RESULT FAILED http=%d total=%d ms error=%s body=\"%s\"", r.http_status, r.total_ms,
+                 r.error.c_str(), answer.c_str());
+    }
+    LogHeap("after request");
+#if DELL_BRAIN_PS_EXPERIMENT
+    RunPowerSaveExperiment(facts);
+#endif
+    vTaskDelete(nullptr);
+}
+
+void DellBrainStartBootTest()
+{
+    // Priority 1: below the touch / PMIC / Env-sensor tasks (priority 3 starved them earlier).
+    xTaskCreate(BootTestTask, "dell_brain_test", 8192, nullptr, 1, nullptr);
+}
+
+#else
+
+void DellBrainStartBootTest() {}
+
+#endif  // DELL_BRAIN_BOOT_TEST

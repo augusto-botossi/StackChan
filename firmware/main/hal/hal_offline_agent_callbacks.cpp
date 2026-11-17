@@ -13,6 +13,7 @@
 #include <assets/assets.h>
 #include <settings.h>
 #include "board/place_lookup.h"
+#include "board/dell_brain.h"
 
 static const std::string_view _tag = "HAL-OfflineAgent";
 
@@ -345,4 +346,6 @@ void Hal::startOfflineAgent()
             GetHAL().updateOfflineAgent();
         }
     }, "offline_agent_poll", 8192, NULL, 3, NULL);
+
+    DellBrainStartBootTest();  // stage 1: one HTTP question to the Dell at boot (priority 1, no speech)
 }
