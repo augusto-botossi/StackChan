@@ -303,6 +303,20 @@ void Hal::registerOfflineAgentCallbacks(OfflineAgentModule* agent)
 
         return name_prefix + augmented;
     });
+
+#if DELL_BRAIN_ASSISTANT
+    // The Dell answers every question EXCEPT the ones about the user's name: the name lives in this firmware (flash),
+    // the server knows nothing about it, so those stay with the on-module LLM and its name prefix.
+    agent->onExternalBrain([](uint32_t turn_id, const std::string& question) -> bool {
+        std::string lower = question;
+        std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
+        for (const char* phrase : {"my name", "who am i", "who i am", "know me", "remember me", "call me",
+                                   "what am i called", "forget my name"}) {
+            if (lower.find(phrase) != std::string::npos) return false;
+        }
+        return DellBrainSubmit(turn_id, question);
+    });
+#endif
 }
 
 void Hal::constructAndStartOfflineAgent()
@@ -317,6 +331,11 @@ void Hal::constructAndStartOfflineAgent()
 bool Hal::speakViaOfflineAgent(const std::string& text)
 {
     return offline_agent_ ? offline_agent_->requestSpeak(text) : false;
+}
+
+void Hal::deliverBrainResult(uint32_t turn_id, const std::string& speak_text, bool then_run_local)
+{
+    if (offline_agent_) offline_agent_->deliverExternalResult(turn_id, speak_text, then_run_local);
 }
 
 void Hal::startOfflineAgent()
@@ -352,5 +371,5 @@ void Hal::startOfflineAgent()
         }
     }, "offline_agent_poll", 8192, NULL, 3, NULL);
 
-    DellBrainStartBootTest();  // stage 1: one HTTP question to the Dell at boot (priority 1, no speech)
+    DellBrainStart();  // stage 3: the Dell worker task (priority 1); the stage 1/2 boot test only if enabled
 }

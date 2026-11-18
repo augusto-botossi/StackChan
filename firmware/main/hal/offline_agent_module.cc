@@ -276,6 +276,28 @@ void OfflineAgentModule::sendMelottsInference(const std::string& text)
     mclog::tagInfo(_tag, "-> melotts inference ({}): {}", kSpeakViaStreamObject ? "stream" : "plain", text);
 }
 
+void OfflineAgentModule::deliverExternalResult(uint32_t turn_id, const std::string& speak_text, bool then_run_local)
+{
+    std::lock_guard<std::mutex> lock(_ext_mutex);
+    _ext_has_result = true;
+    _ext_result_id = turn_id;
+    _ext_result_speak = speak_text;
+    _ext_result_run_local = then_run_local;
+}
+
+// Poll task only: a turn that starts here and not from an ASR result (the announcement before a local answer ended).
+void OfflineAgentModule::startLocalTurn(const std::string& text)
+{
+    setState(State::Processing);
+    _turn_started_ms = esp_timer_get_time() / 1000;
+    _last_llm_activity_ms = _turn_started_ms;
+    _llm_turn_finished = false;
+    _estimated_speech_ms = 0;
+    _runaway_handled = false;
+    _finish_queued = false;
+    processWithLocalLlm(text);
+}
+
 bool OfflineAgentModule::requestSpeak(const std::string& text)
 {
     if (_state == State::Uninitialized || text.empty()) return false;
@@ -865,6 +887,46 @@ void OfflineAgentModule::update()
         if (!to_speak.empty()) speakNow(to_speak);
     }
 
+    // The answer of the external brain (Dell) for the question this turn is waiting on.
+    {
+        bool have = false, run_local = false;
+        uint32_t id = 0;
+        std::string speak;
+        {
+            std::lock_guard<std::mutex> lock(_ext_mutex);
+            if (_ext_has_result) {
+                have = true;
+                id = _ext_result_id;
+                speak = std::move(_ext_result_speak);
+                run_local = _ext_result_run_local;
+                _ext_result_speak.clear();
+                _ext_has_result = false;
+            }
+        }
+        const uint32_t ext_now = esp_timer_get_time() / 1000;
+        if (have) {
+            if (_state == State::Processing && _ext_pending && id == _ext_turn_id) {
+                _ext_pending = false;
+                mclog::tagInfo(_tag, "External brain answered turn {} after {} ms (run_local={}): {}", id,
+                               ext_now - _ext_started_ms, run_local, speak);
+                if (speak.empty()) {
+                    processWithLocalLlm(_ext_question);
+                } else {
+                    if (run_local) _local_after_speech = _ext_question;
+                    speakNow(speak);
+                }
+            } else {
+                mclog::tagError(_tag, "Dropping a late external answer (turn {}, now turn {}, state {})", id,
+                                _ext_turn_id, (int)_state);
+            }
+        } else if (_ext_pending && _state == State::Processing && ext_now - _ext_started_ms > 17000) {
+            // Safety net, shorter than the LLM stall watchdog (20 s): the worker should have answered long ago.
+            mclog::tagError(_tag, "External brain did not answer within 17 s");
+            _ext_pending = false;
+            speakNow("I cannot reach the server.");
+        }
+    }
+
     if (_melotts_relink_due_ms != 0) {
         uint32_t relink_now = esp_timer_get_time() / 1000;
         if (static_cast<int32_t>(relink_now - _melotts_relink_due_ms) >= 0) {
@@ -1272,6 +1334,24 @@ void OfflineAgentModule::handleAsrResult(const std::string& text, bool finished)
     _llm_turn_finished = false;
     _estimated_speech_ms = 0;
     _runaway_handled = false;
+    // External brain first (the Dell server), if one is registered and takes this question.
+    if (_external_brain_cb) {
+        _ext_turn_id++;
+        _ext_question = text;
+        if (_external_brain_cb(_ext_turn_id, text)) {
+            _ext_pending = true;
+            _ext_started_ms = esp_timer_get_time() / 1000;
+            mclog::tagInfo(_tag, "Question handed to the external brain (turn {})", _ext_turn_id);
+            return;
+        }
+        mclog::tagInfo(_tag, "External brain not used for this question - on-module LLM");
+    }
+    processWithLocalLlm(text);
+}
+
+// The part of handleAsrResult() that talks to the on-module LLM. State is already Processing.
+void OfflineAgentModule::processWithLocalLlm(const std::string& text)
+{
     // Logged/captioned text stays the original spoken words - only
     // what actually goes to the LLM gets augmented, so the on-screen
     // caption and logs still reflect what was really said.
@@ -1564,6 +1644,8 @@ void OfflineAgentModule::handleLlmStall(uint32_t silent_ms)
     }
     _llm_turn_finished = true;
     _finish_queued = true;  // a late helper/watchdog signal must not act on this abandoned turn
+    _ext_pending = false;
+    _local_after_speech.clear();
     _conversation_char_estimate += _accumulated_llm_text.size();
     _sensor_data_just_deferred = false;
     setState(State::Idle);
@@ -1633,6 +1715,14 @@ void OfflineAgentModule::handleMelottsFinished(bool finished)
     if (_finish_queued) return;
     _finish_queued = true;
 
+    if (!_local_after_speech.empty()) {
+        // The announcement "using the internal module LLM now" is over: answer the question that was asked.
+        std::string question = std::move(_local_after_speech);
+        _local_after_speech.clear();
+        mclog::tagInfo(_tag, "Announcement finished - answering the question with the on-module LLM: {}", question);
+        startLocalTurn(question);
+        return;
+    }
     mclog::tagInfo(_tag, "Speech playback complete (on Module LLM's own speaker) - entering follow-up window");
     setState(State::FollowUp);
     startFollowUpWindow();
