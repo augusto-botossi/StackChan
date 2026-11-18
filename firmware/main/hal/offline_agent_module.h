@@ -113,6 +113,12 @@ public:
     using PromptAugmentCallback = std::function<std::string(const std::string& asr_text)>;
     void onBeforeLlmInference(PromptAugmentCallback cb) { _prompt_augment_cb = cb; }
 
+    // Speak a ready-made text (e.g. the answer of the Dell server) with melotts. Thread-safe: may be called from
+    // any task. The text is queued; update() (poll task) starts it when the agent is Idle (queued text that cannot
+    // start within 15 s is dropped). For that turn melotts is unlinked from the on-module LLM and re-linked
+    // afterwards. Returns false if the agent is not running.
+    bool requestSpeak(const std::string& text);
+
 private:
     struct Impl;
     Impl* _impl;
@@ -157,6 +163,8 @@ private:
     void handleLlmEndOfText(size_t marker_pos);
 
     void sendLlmInference(const std::string& text);
+    void speakNow(const std::string& text);              // poll task only
+    void sendMelottsInference(const std::string& text);  // explicit melotts input (melotts unlinked)
 
     // Sends a bare {"work_id":..., "action":"work"/"pause"} request -
     // confirmed via direct testing (test_pause_resume.py) to reliably
@@ -255,6 +263,12 @@ private:
     bool _runaway_handled = false;
     bool _force_reset_next_turn = false;
     uint32_t _melotts_relink_due_ms = 0;  // 0 = nothing pending
+
+    // requestSpeak() hand-over between any task and the poll task
+    std::mutex _speak_mutex;
+    std::string _pending_speak;
+    uint32_t _pending_speak_ms = 0;
+    bool _explicit_speech_turn = false;  // melotts is unlinked from the LLM for this turn (re-link afterwards)
 
     std::string _kws_work_id, _vad_work_id, _asr_work_id, _llm_work_id, _melotts_work_id;
     std::string _accumulated_asr_text;

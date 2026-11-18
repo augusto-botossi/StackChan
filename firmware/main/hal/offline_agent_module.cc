@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cctype>
 #include <utility>
+#include <vector>
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -204,6 +205,118 @@ void OfflineAgentModule::sendLlmInference(const std::string& text)
 // in setupLlm() now asks the LLM itself to avoid contractions instead -
 // less reliable than direct text rewriting, but the only lever chaining
 // leaves us.
+
+// MeloTTS mispronounces contractions ("I'm" came out as "I delta am"), and a text we speak ourselves does pass
+// through our code, so expand them here (same table as the old direct-to-melotts design).
+static std::string expand_contractions(const std::string& text)
+{
+    static const std::vector<std::pair<std::string, std::string>> kContractions = {
+        {"I'm", "I am"}, {"I've", "I have"}, {"I'll", "I will"}, {"I'd", "I would"},
+        {"you're", "you are"}, {"you've", "you have"}, {"you'll", "you will"}, {"you'd", "you would"},
+        {"we're", "we are"}, {"we've", "we have"}, {"we'll", "we will"}, {"we'd", "we would"},
+        {"they're", "they are"}, {"they've", "they have"}, {"they'll", "they will"}, {"they'd", "they would"},
+        {"he's", "he is"}, {"he'll", "he will"}, {"he'd", "he would"},
+        {"she's", "she is"}, {"she'll", "she will"}, {"she'd", "she would"},
+        {"it's", "it is"}, {"it'll", "it will"},
+        {"that's", "that is"}, {"that'll", "that will"},
+        {"what's", "what is"}, {"who's", "who is"}, {"here's", "here is"}, {"there's", "there is"},
+        {"let's", "let us"},
+        {"don't", "do not"}, {"doesn't", "does not"}, {"didn't", "did not"},
+        {"can't", "cannot"}, {"couldn't", "could not"},
+        {"won't", "will not"}, {"wouldn't", "would not"},
+        {"isn't", "is not"}, {"aren't", "are not"}, {"wasn't", "was not"}, {"weren't", "were not"},
+        {"shouldn't", "should not"}, {"haven't", "have not"}, {"hasn't", "has not"}, {"hadn't", "had not"},
+    };
+
+    std::string result = text;
+    for (const auto& [contraction, expansion] : kContractions) {
+        for (const std::string& variant :
+             {contraction, std::string(1, (char)toupper((unsigned char)contraction[0])) + contraction.substr(1)}) {
+            size_t pos = 0;
+            while ((pos = result.find(variant, pos)) != std::string::npos) {
+                std::string replacement = expansion;
+                if (isupper((unsigned char)variant[0])) {
+                    replacement[0] = (char)toupper((unsigned char)replacement[0]);
+                }
+                result.replace(pos, variant.size(), replacement);
+                pos += replacement.size();
+            }
+        }
+    }
+    return result;
+}
+
+// Object used to feed text to melotts. melotts was set up with input ["tts.utf-8.stream", <llm work_id>], so the
+// matching explicit input is the stream object (same {delta,index,finish} shape as llm.utf-8.stream). If a probe
+// shows that melotts stays silent, set this to false to use the old bare-string "tts.utf-8" form instead.
+static constexpr bool kSpeakViaStreamObject = true;
+
+void OfflineAgentModule::sendMelottsInference(const std::string& text)
+{
+    std::lock_guard<std::mutex> lock(_impl->tx_mutex);
+    std::string req;
+    if (kSpeakViaStreamObject) {
+        req = build_request(_melotts_work_id, "inference", "tts.utf-8.stream",
+            [&](ArduinoJson::JsonObject data) {
+                data["delta"] = text;
+                data["index"] = 0;
+                data["finish"] = true;
+            });
+    } else {
+        ArduinoJson::JsonDocument doc;
+        doc["request_id"] = new_request_id();
+        doc["work_id"] = _melotts_work_id;
+        doc["action"] = "inference";
+        doc["object"] = "tts.utf-8";
+        doc["data"] = text;  // bare string, not an object
+        ArduinoJson::serializeJson(doc, req);
+        req += "\n";
+    }
+    uart_write_bytes(_impl->uart_num, req.data(), req.size());
+    mclog::tagInfo(_tag, "-> melotts inference ({}): {}", kSpeakViaStreamObject ? "stream" : "plain", text);
+}
+
+bool OfflineAgentModule::requestSpeak(const std::string& text)
+{
+    if (_state == State::Uninitialized || text.empty()) return false;
+    std::lock_guard<std::mutex> lock(_speak_mutex);
+    _pending_speak = text;
+    _pending_speak_ms = esp_timer_get_time() / 1000;
+    return true;
+}
+
+// Poll task only. Speaks a text that did not come from the on-module LLM.
+void OfflineAgentModule::speakNow(const std::string& raw)
+{
+    const std::string text = expand_contractions(raw);
+    const uint32_t now = esp_timer_get_time() / 1000;
+    mclog::tagInfo(_tag, "Speaking a ready-made text ({} chars)", text.size());
+
+    // Same bookkeeping as the end of an LLM turn, so the finish helper's signal (or the fallback timer) ends it.
+    _explicit_speech_turn = true;
+    _melotts_relink_due_ms = 0;
+    _accumulated_llm_text = text;  // lets the echo guard recognise Becky's own words in the follow-up window
+    _llm_turn_finished = true;
+    _runaway_handled = false;
+    _finish_queued = false;
+    _turn_started_ms = now;
+    _last_llm_activity_ms = now;
+    _llm_finished_ms = now;
+    // Fallback only (the helper normally ends the turn): about 13 characters per second, capped at 90 s.
+    const uint32_t est = 3000 + (uint32_t)text.size() * 90;
+    _estimated_speech_ms = est > 90000 ? 90000 : est;
+
+    // Breadcrumbs: if the device ever freezes here, the last line printed shows which step it never finished.
+    mclog::tagInfo(_tag, "speakNow 1/4: caption");
+    if (_speech_text_cb) _speech_text_cb(text);
+    mclog::tagInfo(_tag, "speakNow 2/4: unlink");
+    sendLinkAction("unlink", _melotts_work_id, _llm_work_id);
+    mclog::tagInfo(_tag, "speakNow 3/4: melotts input");
+    sendMelottsInference(text);
+    mclog::tagInfo(_tag, "speakNow 4/4: state -> Speaking");
+    setState(State::Speaking);
+    mclog::tagInfo(_tag, "speakNow done");
+}
 
 void OfflineAgentModule::sendWorkAction(const std::string& work_id)
 {
@@ -725,6 +838,33 @@ void OfflineAgentModule::update()
 
     // Re-link melotts a few seconds after a runaway answer was cut off (it was unlinked so the
     // looping text would stop being spoken - see handleLlmRunaway()).
+    // A turn spoken with requestSpeak() has ended (state left Speaking): link melotts back to the LLM shortly.
+    if (_explicit_speech_turn && _state != State::Speaking) {
+        _explicit_speech_turn = false;
+        _melotts_relink_due_ms = (esp_timer_get_time() / 1000) + 300;
+        if (_melotts_relink_due_ms == 0) _melotts_relink_due_ms = 1;
+    }
+
+    // Text handed over by requestSpeak(): start it when idle, drop it if it waited too long.
+    {
+        std::string to_speak;
+        {
+            std::lock_guard<std::mutex> lock(_speak_mutex);
+            if (!_pending_speak.empty()) {
+                const uint32_t waited = (esp_timer_get_time() / 1000) - _pending_speak_ms;
+                if (_state == State::Idle) {
+                    to_speak = std::move(_pending_speak);
+                    _pending_speak.clear();
+                } else if (waited > 15000) {
+                    mclog::tagError(_tag, "Dropping a queued text: agent was busy (state={}) for {} ms", (int)_state,
+                                    waited);
+                    _pending_speak.clear();
+                }
+            }
+        }
+        if (!to_speak.empty()) speakNow(to_speak);
+    }
+
     if (_melotts_relink_due_ms != 0) {
         uint32_t relink_now = esp_timer_get_time() / 1000;
         if (static_cast<int32_t>(relink_now - _melotts_relink_due_ms) >= 0) {

@@ -228,6 +228,8 @@ public:
         return _offline_agent_start_requested;
     }
     void startOfflineAgent();
+    // Thread-safe: queue a text for the offline agent to speak (see OfflineAgentModule::requestSpeak()).
+    bool speakViaOfflineAgent(const std::string& text);
     void updateOfflineAgent()
     {
         if (offline_agent_) {

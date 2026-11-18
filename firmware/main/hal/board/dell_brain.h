@@ -15,9 +15,15 @@
 #define DELL_BRAIN_BOOT_TEST 1
 #endif
 
+// Isolation test for the speech path: 1 = skip Wi-Fi and the Dell completely, 3 s after the agent starts speak one
+// fixed sentence. Set back to 0 for the real boot test.
+#ifndef DELL_BRAIN_SPEAK_ONLY_TEST
+#define DELL_BRAIN_SPEAK_ONLY_TEST 0
+#endif
+
 // Measurement only: after the first call, repeat calls with Wi-Fi power save ON/OFF (about 80 s).
 #ifndef DELL_BRAIN_PS_EXPERIMENT
-#define DELL_BRAIN_PS_EXPERIMENT 1
+#define DELL_BRAIN_PS_EXPERIMENT 0  // the measurement is done (2026-11-17); set 1 to repeat it
 #endif
 
 struct DellFacts {
