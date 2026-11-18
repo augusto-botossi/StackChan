@@ -2,6 +2,7 @@
  * Becky "Dell brain" client, stage 1. See dell_brain.h.
  */
 #include "dell_brain.h"
+#include "hal/hal.h"
 
 #include <board.h>
 #include <wifi_manager.h>
@@ -17,7 +18,7 @@
 #include <memory>
 
 #ifndef DELL_BRAIN_URL
-#define DELL_BRAIN_URL "http://192.168.50.127:8090/ask_text"
+#define DELL_BRAIN_URL "http://192.168.50.100:8090/ask_text"
 #endif
 
 static const char* TAG = "dell_brain";
@@ -252,6 +253,8 @@ static void BootTestTask(void*)
     LogHeap("after wifi");
     if (!up) {
         ESP_LOGW(TAG, "stage 1 test skipped: no Wi-Fi (check saved credentials / signal)");
+        const bool queued = GetHAL().speakViaOfflineAgent("I cannot reach the server.");
+        ESP_LOGI(TAG, "speech %s: I cannot reach the server.", queued ? "queued" : "NOT queued");
         vTaskDelete(nullptr);
         return;
     }
@@ -283,16 +286,38 @@ static void BootTestTask(void*)
                  r.error.c_str(), answer.c_str());
     }
     LogHeap("after request");
+
+    // Stage 2: speak the answer (or the failure sentence) through melotts.
+    {
+        const std::string to_speak = r.ok ? answer : std::string("I cannot reach the server.");
+        const bool queued          = GetHAL().speakViaOfflineAgent(to_speak);
+        ESP_LOGI(TAG, "speech %s: %s", queued ? "queued" : "NOT queued", to_speak.c_str());
+    }
 #if DELL_BRAIN_PS_EXPERIMENT
     RunPowerSaveExperiment(facts);
 #endif
     vTaskDelete(nullptr);
 }
 
+#if DELL_BRAIN_SPEAK_ONLY_TEST
+static void SpeakOnlyTask(void*)
+{
+    vTaskDelay(pdMS_TO_TICKS(3000));
+    const bool queued = GetHAL().speakViaOfflineAgent("This is a speech test. The Wi-Fi is not used.");
+    ESP_LOGI(TAG, "speak-only test: speech %s", queued ? "queued" : "NOT queued");
+    vTaskDelete(nullptr);
+}
+#endif
+
 void DellBrainStartBootTest()
 {
     // Priority 1: below the touch / PMIC / Env-sensor tasks (priority 3 starved them earlier).
+#if DELL_BRAIN_SPEAK_ONLY_TEST
+    ESP_LOGW(TAG, "SPEAK-ONLY TEST: no Wi-Fi, no Dell request");
+    xTaskCreate(SpeakOnlyTask, "dell_speak_test", 4096, nullptr, 1, nullptr);
+#else
     xTaskCreate(BootTestTask, "dell_brain_test", 8192, nullptr, 1, nullptr);
+#endif
 }
 
 #else

@@ -314,6 +314,11 @@ void Hal::constructAndStartOfflineAgent()
     }
 }
 
+bool Hal::speakViaOfflineAgent(const std::string& text)
+{
+    return offline_agent_ ? offline_agent_->requestSpeak(text) : false;
+}
+
 void Hal::startOfflineAgent()
 {
     mclog::tagInfo(_tag, "start offline agent");
