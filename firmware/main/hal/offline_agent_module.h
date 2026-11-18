@@ -119,6 +119,17 @@ public:
     // afterwards. Returns false if the agent is not running.
     bool requestSpeak(const std::string& text);
 
+    // External brain (the Dell server). When the callback is set, handleAsrResult() offers every recognised question to it
+    // BEFORE the on-module LLM: return true = "I take it" (the answer comes later through deliverExternalResult()),
+    // false = "use the on-module LLM". The callback runs in the poll task and must not block.
+    using ExternalBrainCallback = std::function<bool(uint32_t turn_id, const std::string& question)>;
+    void onExternalBrain(ExternalBrainCallback cb) { _external_brain_cb = cb; }
+
+    // Thread-safe, called from any task for a turn that onExternalBrain() accepted. speak_text is spoken (the answer,
+    // or a failure sentence). then_run_local = after speaking it, answer the same question with the on-module LLM.
+    // An empty speak_text with then_run_local = answer with the on-module LLM at once.
+    void deliverExternalResult(uint32_t turn_id, const std::string& speak_text, bool then_run_local);
+
 private:
     struct Impl;
     Impl* _impl;
@@ -269,6 +280,21 @@ private:
     std::string _pending_speak;
     uint32_t _pending_speak_ms = 0;
     bool _explicit_speech_turn = false;  // melotts is unlinked from the LLM for this turn (re-link afterwards)
+
+    // External brain hand-over (see onExternalBrain)
+    ExternalBrainCallback _external_brain_cb;
+    uint32_t _ext_turn_id = 0;             // poll task only
+    bool _ext_pending = false;             // poll task only: waiting for the external answer of _ext_turn_id
+    uint32_t _ext_started_ms = 0;
+    std::string _ext_question;             // the question of that turn
+    std::string _local_after_speech;       // poll task only: question to give the on-module LLM when the announcement ends
+    std::mutex _ext_mutex;                 // guards the result slot below
+    bool _ext_has_result = false;
+    uint32_t _ext_result_id = 0;
+    std::string _ext_result_speak;
+    bool _ext_result_run_local = false;
+    void processWithLocalLlm(const std::string& text);  // the on-module LLM path of handleAsrResult()
+    void startLocalTurn(const std::string& text);       // Processing + processWithLocalLlm, for a turn that did not start from ASR
 
     std::string _kws_work_id, _vad_work_id, _asr_work_id, _llm_work_id, _melotts_work_id;
     std::string _accumulated_asr_text;

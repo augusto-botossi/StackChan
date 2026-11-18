@@ -10,9 +10,26 @@
 #include <cmath>
 #include <string>
 
-// Set to 0 to compile the boot-time self test out.
+// Stage 3: the Dell answers the real questions (handleAsrResult), with a fallback to the on-module LLM.
+// 0 = old behaviour, everything stays on the module.
+#ifndef DELL_BRAIN_ASSISTANT
+#define DELL_BRAIN_ASSISTANT 1
+#endif
+
+// Consecutive failed questions before Becky announces the internal module LLM and switches to it.
+#ifndef DELL_BRAIN_FAILURES_BEFORE_FALLBACK
+#define DELL_BRAIN_FAILURES_BEFORE_FALLBACK 2
+#endif
+
+// While in internal-module mode, check /health this often (ms) and go back to the Dell silently when it answers.
+// 0 = never come back until the next reboot.
+#ifndef DELL_BRAIN_PROBE_MS
+#define DELL_BRAIN_PROBE_MS 120000
+#endif
+
+// Stage 1/2 boot self test (one fixed question + speech at boot). Do not enable together with DELL_BRAIN_ASSISTANT.
 #ifndef DELL_BRAIN_BOOT_TEST
-#define DELL_BRAIN_BOOT_TEST 1
+#define DELL_BRAIN_BOOT_TEST 0
 #endif
 
 // Isolation test for the speech path: 1 = skip Wi-Fi and the Dell completely, 3 s after the agent starts speak one
@@ -56,3 +73,14 @@ DellBrainResult DellBrainAsk(const DellFacts& facts, const std::string& question
 // Stage 1: creates a priority-1 task that connects Wi-Fi (saved credentials), sends one fixed question
 // with fixed facts, and logs the answer and the time it took. No speech.
 void DellBrainStartBootTest();
+
+// Stage 3: hand a question to the worker task (non-blocking). Returns false when the Dell cannot be used right now
+// (worker not ready, internal-module mode, worker still busy): the caller then uses the on-module LLM. When true, the
+// worker later calls GetHAL().deliverBrainResult(turn_id, ...) with the text to speak.
+bool DellBrainSubmit(uint32_t turn_id, const std::string& question);
+
+// GET /health, true on HTTP 200. Blocking, Wi-Fi must be up.
+bool DellBrainHealth(int timeout_ms = 3000);
+
+// Entry point called when the offline agent starts: starts the stage 3 worker (DELL_BRAIN_ASSISTANT) and/or the boot test.
+void DellBrainStart();

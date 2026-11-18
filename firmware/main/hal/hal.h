@@ -230,6 +230,8 @@ public:
     void startOfflineAgent();
     // Thread-safe: queue a text for the offline agent to speak (see OfflineAgentModule::requestSpeak()).
     bool speakViaOfflineAgent(const std::string& text);
+    // Answer of the external brain (Dell) for a question the agent handed over (see OfflineAgentModule::onExternalBrain).
+    void deliverBrainResult(uint32_t turn_id, const std::string& speak_text, bool then_run_local);
     void updateOfflineAgent()
     {
         if (offline_agent_) {

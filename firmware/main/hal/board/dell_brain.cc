@@ -3,6 +3,7 @@
  */
 #include "dell_brain.h"
 #include "hal/hal.h"
+#include "place_lookup.h"
 
 #include <board.h>
 #include <wifi_manager.h>
@@ -14,8 +15,17 @@
 #include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <freertos/queue.h>
+
+#include <atomic>
+#include <cstring>
+#include <new>
 
 #include <memory>
+
+#ifndef DELL_BRAIN_HEALTH_URL
+#define DELL_BRAIN_HEALTH_URL "http://192.168.50.100:8090/health"
+#endif
 
 #ifndef DELL_BRAIN_URL
 #define DELL_BRAIN_URL "http://192.168.50.100:8090/ask_text"
@@ -155,7 +165,7 @@ DellBrainResult DellBrainAsk(const DellFacts& facts, const std::string& question
     return res;
 }
 
-#if DELL_BRAIN_BOOT_TEST
+#if DELL_BRAIN_BOOT_TEST || DELL_BRAIN_ASSISTANT
 
 // Bring Wi-Fi up with the saved credentials. Does NOT use Hal::startNetwork(): that call never gives
 // up and opens the app-setup flow on failure. Here we wait a bounded time and just report.
@@ -164,28 +174,214 @@ static bool EnsureWifi(int wait_ms)
     auto& wifi = WifiManager::GetInstance();
     if (wifi.IsConnected()) return true;
 
-    auto& board = Board::GetInstance();
-    board.SetNetworkEventCallback([](NetworkEvent event, const std::string& data) {
-        switch (event) {
-            case NetworkEvent::Scanning: ESP_LOGI(TAG, "net: scanning"); break;
-            case NetworkEvent::Connecting: ESP_LOGI(TAG, "net: connecting %s", data.c_str()); break;
-            case NetworkEvent::Connected: ESP_LOGI(TAG, "net: connected %s", data.c_str()); break;
-            case NetworkEvent::Disconnected: ESP_LOGW(TAG, "net: disconnected"); break;
-            case NetworkEvent::WifiConfigModeEnter:
-                ESP_LOGW(TAG, "net: the Wi-Fi manager entered config (hotspot) mode");
-                break;
-            default: break;
-        }
-    });
-    board.StartNetwork();  // asynchronous
+    // StartNetwork() only once: a second call would re-initialise the manager and restart its 60 s connect timer.
+    // After a drop the Wi-Fi manager reconnects by itself, so later calls just wait.
+    static bool s_started = false;
+    if (!s_started) {
+        s_started  = true;
+        auto& board = Board::GetInstance();
+        board.SetNetworkEventCallback([](NetworkEvent event, const std::string& data) {
+            switch (event) {
+                case NetworkEvent::Scanning: ESP_LOGI(TAG, "net: scanning"); break;
+                case NetworkEvent::Connecting: ESP_LOGI(TAG, "net: connecting %s", data.c_str()); break;
+                case NetworkEvent::Connected: ESP_LOGI(TAG, "net: connected %s", data.c_str()); break;
+                case NetworkEvent::Disconnected: ESP_LOGW(TAG, "net: disconnected"); break;
+                case NetworkEvent::WifiConfigModeEnter:
+                    ESP_LOGW(TAG, "net: the Wi-Fi manager entered config (hotspot) mode");
+                    break;
+                default: break;
+            }
+        });
+        board.StartNetwork();  // asynchronous
+    }
 
     const int64_t t0 = esp_timer_get_time();
     while (!wifi.IsConnected() && (esp_timer_get_time() - t0) / 1000 < wait_ms) {
         vTaskDelay(pdMS_TO_TICKS(200));
     }
-    board.SetNetworkEventCallback(nullptr);
     return wifi.IsConnected();
 }
+
+#endif  // Wi-Fi helper
+
+#if DELL_BRAIN_ASSISTANT
+
+// ===================================================================================================
+// Stage 3: the Dell answers the real questions.
+// handleAsrResult() (poll task) -> DellBrainSubmit() -> this worker (priority 1) -> Hal::deliverBrainResult() ->
+// OfflineAgentModule::update() speaks it. The poll task never waits for the network.
+// ===================================================================================================
+namespace {
+
+struct Job {
+    uint32_t turn_id;
+    std::string question;
+};
+
+QueueHandle_t g_queue = nullptr;            // one slot, holds a Job*
+std::atomic<bool> g_ready{false};           // the worker finished its start-up Wi-Fi attempt
+std::atomic<bool> g_internal_mode{false};   // true = use the on-module LLM, Dell skipped
+int g_failures = 0;                         // worker task only: consecutive failed questions
+
+constexpr const char* kSayUnreachable = "I cannot reach the server.";
+constexpr const char* kSayInternal    = "I cannot reach the server. Using the internal module LLM now.";
+
+// Everything the sensors know right now. Strings point into PlaceLookup's table (valid during the call).
+DellFacts CollectFacts()
+{
+    DellFacts f;
+    auto env = GetHAL().getEnvSensor();
+    if (env) {
+        auto r = env->getLastReading();
+        if (r.ok) {
+            f.temperature_c = r.temperatureC;
+            f.humidity_pct  = r.humidityPct;
+            f.co2_ppm       = r.co2EquivalentPpm;
+        }
+    }
+    auto gps = GetHAL().getGps();
+    if (gps) {
+        auto fix = gps->getLastFix();
+        if (fix.valid) {
+            f.lat        = fix.latitude;
+            f.lon        = fix.longitude;
+            f.altitude_m = fix.altitudeM;
+            PlaceResult place;
+            if (PlaceLookup::Loaded() && PlaceLookup::Nearest(fix.latitude, fix.longitude, place)) {
+                f.town    = place.name;
+                f.country = place.country;
+            }
+        }
+    }
+    return f;
+}
+
+void HandleJob(const Job& job)
+{
+    const int64_t t0 = esp_timer_get_time();
+    std::string answer;
+    DellBrainResult r;
+    // Budget: Wi-Fi wait <= 5 s, then one request (5 s per socket operation). The agent gives up after 17 s.
+    if (EnsureWifi(5000)) {
+        DellFacts facts = CollectFacts();
+        r               = DellBrainAsk(facts, job.question, answer, 5000);
+    } else {
+        r.error = "no Wi-Fi";
+    }
+    const int elapsed = (int)((esp_timer_get_time() - t0) / 1000);
+
+    if (r.ok) {
+        ESP_LOGI(TAG, "turn %u OK total=%d (request %d, connect %d, first_data %d) ms answer=\"%s\"",
+                 (unsigned)job.turn_id, elapsed, r.total_ms, r.connect_ms, r.first_data_ms, answer.c_str());
+        g_failures = 0;
+        GetHAL().deliverBrainResult(job.turn_id, answer, false);
+        return;
+    }
+
+    g_failures++;
+    ESP_LOGW(TAG, "turn %u FAILED after %d ms: %s (http %d) - consecutive failures %d of %d", (unsigned)job.turn_id,
+             elapsed, r.error.c_str(), r.http_status, g_failures, DELL_BRAIN_FAILURES_BEFORE_FALLBACK);
+    if (g_failures >= DELL_BRAIN_FAILURES_BEFORE_FALLBACK) {
+        g_failures = 0;
+        g_internal_mode = true;
+        ESP_LOGW(TAG, "switching to the internal module LLM%s",
+                 DELL_BRAIN_PROBE_MS > 0 ? " (the Dell is checked again from time to time)" : " until reboot");
+        // Announce it, then the agent answers this same question with the on-module LLM.
+        GetHAL().deliverBrainResult(job.turn_id, kSayInternal, true);
+    } else {
+        GetHAL().deliverBrainResult(job.turn_id, kSayUnreachable, false);
+    }
+}
+
+void AssistantTask(void*)
+{
+    // Get Wi-Fi up and the first TCP route warm before the first question (the first call was 170-890 ms slower).
+    const int64_t t0 = esp_timer_get_time();
+    const bool up    = EnsureWifi(30000);
+    ESP_LOGI(TAG, "assistant: Wi-Fi %s after %ld ms", up ? "UP" : "NOT connected",
+             (long)((esp_timer_get_time() - t0) / 1000));
+    if (up) {
+        wifi_ap_record_t ap = {};
+        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) ESP_LOGI(TAG, "RSSI %d dBm", (int)ap.rssi);
+        const bool health = DellBrainHealth();
+        ESP_LOGI(TAG, "assistant: Dell /health %s", health ? "OK" : "not reachable");
+    }
+    g_ready = true;  // from now on questions go to the Dell (until then: on-module LLM)
+    int64_t last_probe_ms = esp_timer_get_time() / 1000;
+
+    for (;;) {
+        Job* job = nullptr;
+        if (xQueueReceive(g_queue, &job, pdMS_TO_TICKS(1000)) == pdTRUE && job) {
+            HandleJob(*job);
+            delete job;
+            continue;
+        }
+#if DELL_BRAIN_PROBE_MS > 0
+        const int64_t now_ms = esp_timer_get_time() / 1000;
+        if (g_internal_mode && now_ms - last_probe_ms >= DELL_BRAIN_PROBE_MS) {
+            last_probe_ms = now_ms;
+            if (EnsureWifi(8000) && DellBrainHealth()) {
+                g_internal_mode = false;
+                g_failures      = 0;
+                ESP_LOGI(TAG, "the Dell answers /health again - back to the Dell brain");
+            } else {
+                ESP_LOGI(TAG, "probe: the Dell is still unreachable, staying on the internal module LLM");
+            }
+        }
+#else
+        (void)last_probe_ms;
+#endif
+    }
+}
+
+}  // namespace
+
+bool DellBrainSubmit(uint32_t turn_id, const std::string& question)
+{
+    if (!g_ready || g_internal_mode || !g_queue) return false;
+    Job* job = new (std::nothrow) Job{turn_id, question};
+    if (!job) return false;
+    if (xQueueSend(g_queue, &job, 0) != pdTRUE) {  // a previous question is still in flight
+        delete job;
+        return false;
+    }
+    return true;
+}
+
+bool DellBrainHealth(int timeout_ms)
+{
+    esp_http_client_config_t cfg = {};
+    cfg.url                      = DELL_BRAIN_HEALTH_URL;
+    cfg.method                   = HTTP_METHOD_GET;
+    cfg.timeout_ms               = timeout_ms;
+    cfg.disable_auto_redirect    = true;
+    cfg.keep_alive_enable        = false;
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (!client) return false;
+    const esp_err_t err = esp_http_client_perform(client);
+    const int status    = esp_http_client_get_status_code(client);
+    esp_http_client_cleanup(client);
+    return err == ESP_OK && status == 200;
+}
+
+#else  // !DELL_BRAIN_ASSISTANT
+
+bool DellBrainSubmit(uint32_t, const std::string&) { return false; }
+bool DellBrainHealth(int) { return false; }
+
+#endif  // DELL_BRAIN_ASSISTANT
+
+void DellBrainStart()
+{
+#if DELL_BRAIN_ASSISTANT
+    g_queue = xQueueCreate(1, sizeof(Job*));
+    // Priority 1: below the touch / PMIC / Env-sensor tasks. 8 KB: cJSON, std::string, HTTP client.
+    xTaskCreate(AssistantTask, "dell_brain", 8192, nullptr, 1, nullptr);
+#endif
+    DellBrainStartBootTest();
+}
+
+#if DELL_BRAIN_BOOT_TEST
 
 #if DELL_BRAIN_PS_EXPERIMENT
 // Same call, Wi-Fi power save ON (modem sleep) vs OFF, alternating, to see where the extra time goes.
