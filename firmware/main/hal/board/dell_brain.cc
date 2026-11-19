@@ -371,8 +371,57 @@ bool DellBrainHealth(int) { return false; }
 
 #endif  // DELL_BRAIN_ASSISTANT
 
+#if DELL_BRAIN_POWER_LOG
+bool StackchanPmicDiag(int* vbus_mv, int* vbat_mv, int* vsys_mv, int* raw7, bool raw);  // stackchan.cc
+
+// Every 2 s: battery level, charging, and the AXP2101 voltages with the minimum seen in between (sampled every
+// 200 ms, so a short dip at the wake word still shows). A line is printed at once when VBUS < 4.2 V or VSYS < 3.7 V (the PMIC holds VBUS at about 4.4 V on a weak charger: that is normal, not a dip).
+// The first line also carries the PMIC power-on/off source and IRQ registers (they survive a CPU reset).
+static void PowerLogTask(void*)
+{
+    bool first = true;
+    int vbus_min = 99999, vsys_min = 99999, vbat_min = 99999;
+    int64_t last_print_ms = 0;
+    int last_level = -1;
+    bool last_chg = false;
+    for (;;) {
+        int vbus = -1, vbat = -1, vsys = -1, raw[7] = {-1, -1, -1, -1, -1, -1, -1};
+        const bool ok = StackchanPmicDiag(&vbus, &vbat, &vsys, raw, first);
+        if (ok) {
+            if (vbus >= 0 && vbus < vbus_min) vbus_min = vbus;
+            if (vsys >= 0 && vsys < vsys_min) vsys_min = vsys;
+            if (vbat >= 0 && vbat < vbat_min) vbat_min = vbat;
+        }
+        const int64_t now_ms = esp_timer_get_time() / 1000;
+        const bool dip = ok && ((vbus >= 0 && vbus < 4200) || (vsys >= 0 && vsys < 3700));
+        if (first || dip || now_ms - last_print_ms >= 2000) {
+            const int level = GetHAL().getBatteryLevel();
+            const bool chg  = GetHAL().isBatteryCharging();
+            ESP_LOGI("power", "%s batt %d%% chg=%d | vbus=%d (min %d) vsys=%d (min %d) vbat=%d (min %d) mV%s",
+                     dip ? "DIP" : "ok", level, (int)chg, vbus, vbus_min, vsys, vsys_min, vbat, vbat_min,
+                     (last_level >= 0 && (level < last_level - 1 || chg != last_chg)) ? "  <-- changed" : "");
+            if (first) {
+                ESP_LOGI("power", "pmic regs: status=%02x %02x  power_on_src=%02x  power_off_src=%02x  irq=%02x %02x %02x"
+                                  "  (-1 = read failed)",
+                         raw[0] & 0xFF, raw[1] & 0xFF, raw[2] & 0xFF, raw[3] & 0xFF, raw[4] & 0xFF, raw[5] & 0xFF,
+                         raw[6] & 0xFF);
+                first = false;
+            }
+            last_level = level;
+            last_chg = chg;
+            last_print_ms = now_ms;
+            vbus_min = vsys_min = vbat_min = 99999;
+        }
+        vTaskDelay(pdMS_TO_TICKS(200));
+    }
+}
+#endif
+
 void DellBrainStart()
 {
+#if DELL_BRAIN_POWER_LOG
+    xTaskCreate(PowerLogTask, "power_log", 4096, nullptr, 1, nullptr);
+#endif
 #if DELL_BRAIN_ASSISTANT
     g_queue = xQueueCreate(1, sizeof(Job*));
     // Priority 1: below the touch / PMIC / Env-sensor tasks. 8 KB: cJSON, std::string, HTTP client.

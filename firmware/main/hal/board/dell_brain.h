@@ -13,7 +13,7 @@
 // Stage 3: the Dell answers the real questions (handleAsrResult), with a fallback to the on-module LLM.
 // 0 = old behaviour, everything stays on the module.
 #ifndef DELL_BRAIN_ASSISTANT
-#define DELL_BRAIN_ASSISTANT 1
+#define DELL_BRAIN_ASSISTANT 1  // 1 = Dell brain with fallback; 0 = no Wi-Fi, no Dell (A/B crash test only).
 #endif
 
 // Consecutive failed questions before Becky announces the internal module LLM and switches to it.
@@ -25,6 +25,11 @@
 // 0 = never come back until the next reboot.
 #ifndef DELL_BRAIN_PROBE_MS
 #define DELL_BRAIN_PROBE_MS 120000
+#endif
+
+// Log battery level and charging state every 5 s (priority-1 task), to catch power dips behind the random resets.
+#ifndef DELL_BRAIN_POWER_LOG
+#define DELL_BRAIN_POWER_LOG 1
 #endif
 
 // Stage 1/2 boot self test (one fixed question + speech at boot). Do not enable together with DELL_BRAIN_ASSISTANT.

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <ctime>
 #include <string>
 #include <vector>
 #include <apps/common/common.h>
@@ -298,6 +299,28 @@ void Hal::registerOfflineAgentCallbacks(OfflineAgentModule* agent)
                 augmented += " Current conditions: " + joined + ".";
             } else {
                 augmented += " No environment sensor reading is currently available.";
+            }
+        }
+
+        // ---- date and time (the module has no clock: it invented "Thursday, 15th of February") ----
+        // Only when asked, in one short plain sentence. Uses the system clock, which the RTC sets at boot (time zone
+        // from NVS). Skipped while the clock is clearly not set (year before 2024).
+        if (contains_any({"what time", "the time", "time is it", "what day", "which day", "day is it", "today",
+                          "tomorrow", "yesterday", "date", "what month", "what year", "o'clock", "oclock"})) {
+            time_t now_t = time(nullptr);
+            struct tm lt = {};
+            localtime_r(&now_t, &lt);
+            if (lt.tm_year + 1900 >= 2024) {
+                // Same shape as the sensor sentences ("Current conditions: ..." works): a bare statement after the
+                // question ("Today is Wednesday...") made the model answer "Great! I'm glad to help" instead.
+                // Day without a leading zero: "November 8", not "November 08".
+                char wk[40];
+                strftime(wk, sizeof(wk), "%A, %B", &lt);
+                char buf[200];
+                snprintf(buf, sizeof(buf),
+                         " Current date and time: %s %d, %d, %02d:%02d. Tell the user only the day, date or time they asked for.",
+                         wk, lt.tm_mday, lt.tm_year + 1900, lt.tm_hour, lt.tm_min);
+                augmented += buf;
             }
         }
 

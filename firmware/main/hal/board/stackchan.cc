@@ -166,6 +166,39 @@ public:
         return true;
     }
 
+    // Diagnostics for the random resets: input/battery/system voltages (mV, -1 = read failed) and, with `raw`, the
+    // power-on source (0x20), power-off source (0x21) and IRQ status (0x48-0x4A) registers. Read-only.
+    struct PmicDiag {
+        int vbus_mv = -1, vbat_mv = -1, vsys_mv = -1;
+        int status1 = -1, status2 = -1, on_src = -1, off_src = -1, irq0 = -1, irq1 = -1, irq2 = -1;
+    };
+    PmicDiag ReadDiag(bool raw)
+    {
+        PmicDiag d;
+        uint8_t b[2];
+        auto mv = [&](uint8_t reg) -> int {
+            if (TryReadRegs(reg, b, 2) != ESP_OK) return -1;
+            return ((b[0] & 0x3F) << 8) | b[1];
+        };
+        auto r8 = [&](uint8_t reg) -> int {
+            uint8_t v = 0;
+            return TryReadRegs(reg, &v, 1) == ESP_OK ? (int)v : -1;
+        };
+        d.vbat_mv = mv(0x34);
+        d.vbus_mv = mv(0x38);
+        d.vsys_mv = mv(0x3A);
+        if (raw) {
+            d.status1 = r8(0x00);
+            d.status2 = r8(0x01);
+            d.on_src  = r8(0x20);
+            d.off_src = r8(0x21);
+            d.irq0    = r8(0x48);
+            d.irq1    = r8(0x49);
+            d.irq2    = r8(0x4A);
+        }
+        return d;
+    }
+
     esp_err_t TryReadPowerStatus(bool& has_external_power, bool& charging, bool& discharging)
     {
         uint8_t power_status = 0;
@@ -351,6 +384,8 @@ private:
     int64_t last_error_log_us_     = 0;
     uint32_t consecutive_failures_ = 0;
 };
+
+static Pmic* g_pmic_diag = nullptr;  // for StackchanPmicDiag()
 
 class M5StackCoreS3Board : public WifiBoard {
 private:
@@ -549,6 +584,7 @@ private:
     {
         ESP_LOGI(TAG, "Init AXP2101");
         pmic_ = new Pmic(i2c_bus_, 0x34);
+        g_pmic_diag = pmic_;
     }
 
     void InitializeAw9523()
@@ -950,4 +986,19 @@ void hal_bridge::toggle_xiaozhi_chat_state()
         return;
     }
     app.ToggleChatState();
+}
+
+// Used by the power log task (dell_brain.cc). Fills the voltages; `raw` adds the PMIC source/IRQ registers.
+bool StackchanPmicDiag(int* vbus_mv, int* vbat_mv, int* vsys_mv, int* raw7, bool raw)
+{
+    if (!g_pmic_diag) return false;
+    auto d = g_pmic_diag->ReadDiag(raw);
+    *vbus_mv = d.vbus_mv;
+    *vbat_mv = d.vbat_mv;
+    *vsys_mv = d.vsys_mv;
+    if (raw && raw7) {
+        raw7[0] = d.status1; raw7[1] = d.status2; raw7[2] = d.on_src; raw7[3] = d.off_src;
+        raw7[4] = d.irq0; raw7[5] = d.irq1; raw7[6] = d.irq2;
+    }
+    return true;
 }

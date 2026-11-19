@@ -324,8 +324,11 @@ void OfflineAgentModule::speakNow(const std::string& raw)
     _turn_started_ms = now;
     _last_llm_activity_ms = now;
     _llm_finished_ms = now;
-    // Fallback only (the helper normally ends the turn): about 13 characters per second, capped at 90 s.
-    const uint32_t est = 3000 + (uint32_t)text.size() * 90;
+    // Fallback only (the helper normally ends the turn): capped at 90 s.
+    // Measured with a stopwatch at speaker_speed 0.9: about 0.4 s + 0.06 s per character (113 chars = 7.3 s,
+    // 80 chars = 5.4 s, 16 chars = 1.4 s; a few readings ran up to 0.3 s per character on short phrases).
+    // 75 ms per character plus a 2 s base (start latency and margin) keeps her from listening to herself.
+    const uint32_t est = 2000 + (uint32_t)text.size() * 75;
     _estimated_speech_ms = est > 90000 ? 90000 : est;
 
     // Breadcrumbs: if the device ever freezes here, the last line printed shows which step it never finished.
