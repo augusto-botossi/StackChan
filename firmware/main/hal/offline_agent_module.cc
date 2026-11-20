@@ -57,6 +57,13 @@ static constexpr uint32_t kFollowUpAsrGraceMs = 3000;
 // on further testing.
 static constexpr uint32_t kAcousticSettlingMs = 800;
 
+// True once the updated module-llm/melotts_finish_helper_v2 is installed on the Module LLM. That helper also reports the
+// real end of speech that never involves the on-module LLM (Dell answers), but only after the audio queue has stayed empty
+// for its settle time, i.e. LATER than the estimate for short and medium answers. So the firmware cannot wait to "see" a
+// real signal before trusting the helper: with this set, the estimate is only a long backstop from the very first answer.
+// Set to false if the helper is not installed (the turn is then ended by the estimate alone).
+static constexpr bool kFinishHelperInstalled = true;
+
 struct OfflineAgentModule::Impl {
     uart_port_t uart_num;
     std::string rx_buffer;  // accumulates partial lines between reads
@@ -308,6 +315,52 @@ bool OfflineAgentModule::requestSpeak(const std::string& text)
 }
 
 // Poll task only. Speaks a text that did not come from the on-module LLM.
+// Rough duration of a spoken text on the Module LLM speaker (MeloTTS, speaker_speed 0.9), in ms.
+// Calibrated with stopwatch readings: one sentence of 22 words ~ 7.3 s, "I do not know that." ~ 1.5 s, and a
+// 7-sentence agenda full of times and acronyms (242 chars) ~ 32 s. Every sentence ends with a pause, acronyms
+// (AM, PM, AI, FRD-COR) are spelled letter by letter and numbers digit by digit, so length alone under-counts.
+// The safety margin grows with the duration because being late on a long answer is what makes her hear herself.
+static uint32_t estimate_speech_ms(const std::string& text)
+{
+    constexpr float kBaseMs = 1000.0f;   // start latency
+    constexpr float kWordMs = 330.0f;
+    constexpr float kAcronymLetterMs = 220.0f;
+    constexpr float kDigitMs = 250.0f;
+    constexpr float kCommaMs = 250.0f;
+    constexpr float kSentenceMs = 650.0f;
+
+    float raw = kBaseMs;
+    size_t i = 0;
+    const size_t n = text.size();
+    while (i < n) {
+        while (i < n && (text[i] == ' ' || text[i] == '\n' || text[i] == '\t')) ++i;
+        const size_t start = i;
+        while (i < n && text[i] != ' ' && text[i] != '\n' && text[i] != '\t') ++i;
+        if (i == start) break;
+        size_t letters = 0, upper = 0, digits = 0, core_len = 0;
+        for (size_t k = start; k < i; ++k) {
+            const unsigned char c = static_cast<unsigned char>(text[k]);
+            if (c >= 'A' && c <= 'Z') { ++letters; ++upper; ++core_len; }
+            else if (c >= 'a' && c <= 'z') { ++letters; ++core_len; }
+            else if (c >= '0' && c <= '9') { ++digits; ++core_len; }
+            else if (c == ':' || c == '-') { ++core_len; }
+            else if (c >= 0x80) { ++letters; ++core_len; }   // non-ASCII letters: count as ordinary word text
+        }
+        if (digits > 0) {
+            raw += std::max(350.0f, digits * kDigitMs);
+        } else if (letters >= 2 && upper == letters) {
+            raw += letters * kAcronymLetterMs;
+        } else if (core_len > 0) {
+            raw += kWordMs + (core_len > 6 ? (core_len - 6) * 30.0f : 0.0f);
+        }
+        const char last = text[i - 1];
+        if (last == ',' || last == ';' || last == ':') raw += kCommaMs;
+        if (last == '.' || last == '!' || last == '?') raw += kSentenceMs;
+    }
+    const float margin = 1.10f + std::min(0.20f, raw / 150000.0f);
+    return static_cast<uint32_t>(raw * margin);
+}
+
 void OfflineAgentModule::speakNow(const std::string& raw)
 {
     const std::string text = expand_contractions(raw);
@@ -327,8 +380,13 @@ void OfflineAgentModule::speakNow(const std::string& raw)
     // Fallback only (the helper normally ends the turn): capped at 90 s.
     // Measured with a stopwatch at speaker_speed 0.9: about 0.4 s + 0.06 s per character (113 chars = 7.3 s,
     // 80 chars = 5.4 s, 16 chars = 1.4 s; a few readings ran up to 0.3 s per character on short phrases).
-    // 75 ms per character plus a 2 s base (start latency and margin) keeps her from listening to herself.
-    const uint32_t est = 2000 + (uint32_t)text.size() * 75;
+    // estimate_speech_ms() models the engine (words, spelled-out acronyms, numbers, commas, sentence pauses) with a
+    // margin that grows with length: a 242-character, 7-sentence agenda took about 32 s (the old 2 s + 75 ms/char
+    // gave 20 s, her own voice was then heard as a "question" in the follow-up window).
+    uint32_t est = estimate_speech_ms(text);
+    // Once the helper has delivered a real end-of-playback signal, the helper ends the turn and this timer is only a
+    // backstop for the case where it misses one (it must not fire first and open the follow-up window while she talks).
+    if (kFinishHelperInstalled || _helper_signal_seen) est += est / 2 + 6000;
     _estimated_speech_ms = est > 90000 ? 90000 : est;
 
     // Breadcrumbs: if the device ever freezes here, the last line printed shows which step it never finished.
@@ -1067,8 +1125,20 @@ void OfflineAgentModule::handleLine(const std::string& jsonLine)
         if (_state == State::Speaking && !_finish_queued) {
             auto data = doc["data"];
             if (data["finish"] | false) {
-                mclog::tagInfo(_tag, "Real playback-complete signal received (Option B helper)");
-                handleMelottsFinished(true);
+                // Speech sent straight to melotts (Dell answers, ready-made texts) never involves the LLM, so the
+                // helper treats a drained audio queue as the end. The same drain also happens when the wake-word
+                // chime finishes, and that stale signal can land just after this speech started. Real speech cannot
+                // be over before this floor (measured ~0.4 s + 0.06 s per character), so anything earlier is ignored.
+                const uint32_t since_start = static_cast<uint32_t>(esp_timer_get_time() / 1000) - _turn_started_ms;
+                const uint32_t floor_ms = 400 + static_cast<uint32_t>(_accumulated_llm_text.size()) * 40;
+                if (_explicit_speech_turn && since_start < floor_ms) {
+                    mclog::tagInfo(_tag, "Ignoring a playback-complete signal {}ms after the speech started (earliest real end {}ms): stale, e.g. the wake-word chime",
+                                   since_start, floor_ms);
+                } else {
+                    mclog::tagInfo(_tag, "Real playback-complete signal received (Option B helper)");
+                    _helper_signal_seen = true;
+                    handleMelottsFinished(true);
+                }
             }
         }
     }

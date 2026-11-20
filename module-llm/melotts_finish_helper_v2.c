@@ -39,7 +39,7 @@
  * completion" lines for one turn, the first ~1s after llm finished while ~5s of speech
  * were still to come). Audio starting again inside this window cancels the pending
  * completion. Tune up if Becky is still cut off, down if follow-ups feel slow. */
-#define SETTLE_MS 3500
+#define SETTLE_MS 300
 
 /* --- discover a unit's work_id via plain TCP taskinfo --- */
 static int discover_work_id(const char *unit_name, char *out_work_id, size_t out_size) {
@@ -205,6 +205,9 @@ static void inject_finish_message(void *ctx, const char *work_id) {
 }
 
 int main(void) {
+    /* Under systemd stdout is a pipe, so printf is fully buffered and journalctl shows nothing until the buffer
+     * fills or the process exits. Line-buffer it so every log line appears at once. */
+    setvbuf(stdout, NULL, _IOLBF, 0);
     void *ctx = zmq_ctx_new();
     char melotts_work_id[64] = {0};
     char llm_work_id[64] = {0};
@@ -242,6 +245,9 @@ int main(void) {
     int poll_count = 0;
     int was_busy = 0;
     int llm_done_this_turn = 0;  /* only true once llm reports finish:true for the CURRENT turn */
+    int llm_in_progress = 0;     /* an llm turn has started (first chunk seen) and not yet reported finish:true */
+    long busy_since_ms = -1;     /* when the current run of audio activity started (diagnostic) */
+    long last_drain_ms = -1;     /* when the queue last went idle (diagnostic: gap length when audio resumes) */
     long llm_done_at_ms = -1;    /* when that finish:true arrived */
     long idle_since_ms = -1;     /* when the audio queue last became empty (-1 = busy / unknown) */
     int  last_idx = -1;          /* diagnostic: previous chunk's index ... */
@@ -258,6 +264,7 @@ int main(void) {
             if (strstr(lbuf, "\"index\":0") && strstr(lbuf, "\"finish\":false")) {
                 /* first chunk of a new turn - reset */
                 llm_done_this_turn = 0;
+                llm_in_progress = 1;
                 llm_done_at_ms = -1;
                 idle_since_ms = -1;
                 last_idx = -1;
@@ -275,6 +282,7 @@ int main(void) {
             last_idx = idx;
             if (strstr(lbuf, "\"finish\":true")) {
                 llm_done_this_turn = 1;
+                llm_in_progress = 0;
                 llm_done_at_ms = now_ms();
                 printf("LLM reported finish:true for current turn\n");
             }
@@ -285,22 +293,38 @@ int main(void) {
             int is_busy = (pending > 0) || (running == 1);
             long t = now_ms();
             if (is_busy) {
+                if (!was_busy) {
+                    if (last_drain_ms >= 0)
+                        printf("Audio resumed after a gap of %ldms (llm_in_progress=%d)\n", t - last_drain_ms, llm_in_progress);
+                    if (busy_since_ms < 0) busy_since_ms = t;
+                }
                 idle_since_ms = -1;  /* audio is queued/playing: any pending completion is cancelled */
             } else if (was_busy) {
                 idle_since_ms = t;   /* the queue just drained */
-                if (!llm_done_this_turn) {
+                last_drain_ms = t;
+                printf("Queue drained after %ldms of audio (llm_in_progress=%d)\n", busy_since_ms >= 0 ? t - busy_since_ms : -1L, llm_in_progress);
+                if (llm_in_progress && !llm_done_this_turn) {
                     printf("Idle between sentences (llm still generating) - ignoring\n");
                 }
             }
-            /* Declare completion only once llm is done AND the queue has stayed empty for
-             * SETTLE_MS, counted from the later of "queue drained" and "llm finished". */
-            if (!is_busy && llm_done_this_turn && idle_since_ms >= 0) {
-                long quiet_since = (idle_since_ms > llm_done_at_ms) ? idle_since_ms : llm_done_at_ms;
+            /* Declare completion once the queue has stayed empty for SETTLE_MS AND no llm turn is
+             * still generating. Two cases:
+             *  - streamed llm answer: llm_done_this_turn (finish:true seen); counted from the later of
+             *    "queue drained" and "llm finished";
+             *  - speech that never involves the llm (the firmware sends the whole text to melotts, e.g.
+             *    answers from the Dell): no llm turn is in progress, so a drained queue that stays empty
+             *    is the real end. The firmware ignores a signal that arrives too early to be real speech
+             *    (e.g. the end of the wake-word chime) - see the floor check in offline_agent_module.cc. */
+            if (!is_busy && idle_since_ms >= 0 && !llm_in_progress) {
+                long quiet_since = (llm_done_this_turn && llm_done_at_ms > idle_since_ms) ? llm_done_at_ms : idle_since_ms;
                 if (t - quiet_since >= SETTLE_MS) {
-                    printf("Genuine completion (llm done, queue empty for %dms)\n", SETTLE_MS);
+                    printf("Genuine completion (%s, queue empty for %dms, last audio run %ldms)\n",
+                           llm_done_this_turn ? "llm done" : "speech without llm", SETTLE_MS,
+                           busy_since_ms >= 0 ? idle_since_ms - busy_since_ms : -1L);
                     inject_finish_message(ctx, melotts_work_id);
                     llm_done_this_turn = 0;  /* once per turn */
                     idle_since_ms = -1;
+                    busy_since_ms = -1;
                 }
             }
             was_busy = is_busy;

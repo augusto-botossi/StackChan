@@ -280,6 +280,7 @@ private:
     std::string _pending_speak;
     uint32_t _pending_speak_ms = 0;
     bool _explicit_speech_turn = false;  // melotts is unlinked from the LLM for this turn (re-link afterwards)
+    bool _helper_signal_seen = false;    // the Module LLM finish helper has delivered a real playback-complete signal since boot
 
     // External brain hand-over (see onExternalBrain)
     ExternalBrainCallback _external_brain_cb;

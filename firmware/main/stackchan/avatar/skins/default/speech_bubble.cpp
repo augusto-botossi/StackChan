@@ -77,10 +77,26 @@ void DefaultSpeechBubble::setSpeech(std::string_view text)
         return;
     }
 
-    _text->setText(text);
-
     lv_point_t text_size;
     lv_text_get_size(&text_size, text.data(), _text->getTextFont(), 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+
+    // Scroll speed. LVGL's default is 40 px/s but clamped to at most 10 s per pass, so a long caption
+    // (a 265-character news answer is ~3000 px wide) was forced to scroll at ~300 px/s: unreadable.
+    // Scroll at a fixed reading rate instead (characters per second, about the pace of the speech),
+    // using the real average character width. Must be set before the text so the animation picks it up.
+    {
+        int chars = 0;
+        for (unsigned char c : text) {
+            if ((c & 0xC0) != 0x80) chars++;  // count UTF-8 characters, not bytes
+        }
+        if (chars < 1) chars = 1;
+        const int kReadingCharsPerSecond = 12;
+        int px_per_second                = text_size.x * kReadingCharsPerSecond / chars;
+        px_per_second                    = max(30, min(px_per_second, 160));
+        lv_obj_set_style_anim_duration(_text->get(), lv_anim_speed((uint32_t)px_per_second), LV_PART_MAIN);
+    }
+
+    _text->setText(text);
 
     int bubble_width = min(text_size.x + _text_mx * 2, _bubble_max_width);
     bubble_width     = max(bubble_width, _bubble_min_width);
