@@ -1,0 +1,21 @@
+# Install on the Dell (replace USER with your Ubuntu username, e.g. bottos):
+#   mkdir -p ~/becky && cp becky_server.py ~/becky/
+#   sudo cp becky-server.service /etc/systemd/system/becky-server.service
+#   sudo nano /etc/systemd/system/becky-server.service      (set User= and the paths)
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now becky-server
+#   journalctl -u becky-server -f                            (watch the log)
+[Unit]
+Description=Becky brain server
+After=network-online.target ollama.service
+Wants=network-online.target
+
+[Service]
+User=USER
+WorkingDirectory=/home/USER/becky
+ExecStart=/usr/bin/python3 /home/USER/becky/becky_server.py --host 0.0.0.0 --port 8090 --log /home/USER/becky/becky_server_log.jsonl
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

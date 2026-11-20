@@ -1,0 +1,7 @@
+# Becky calendar - INVENTED entries for testing. One appointment per line.
+# Dated lines apply to that day only. Undated lines (HH:MM title) apply to TODAY, and only
+# while this file was written today, so an old file is never read out as today's agenda.
+2026-11-17 09:30 Team meeting
+2026-11-17 11:00 Budget review
+2026-11-17 14:30 Call with the audit team
+2026-11-18 10:00 Planning session

@@ -1,0 +1,5 @@
+calendar.txt
+news.txt
+*.log
+__pycache__/
+*.pyc
