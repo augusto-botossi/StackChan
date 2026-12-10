@@ -2,6 +2,7 @@
 #include "board/hal_bridge.h"
 #include <assets/lang_config.h>
 #include <stackchan/stackchan.h>
+#include <stackchan/modifiers/dance.h>
 #include <mooncake_log.h>
 #include <fmt/format.h>
 #include <algorithm>
@@ -125,6 +126,38 @@ void Hal::registerOfflineAgentCallbacks(OfflineAgentModule* agent)
 
     agent->onSpeechText([](const std::string& text) {
         hal_bridge::set_chat_message("assistant", text.c_str());
+    });
+
+    // Radio: while the music plays the agent stays in "Speaking". Replace the plain talking mouth by a singing
+    // animation (head sway, happy eyes, rhythmic mouth), and end it when the music stops.
+    static int s_singing_modifier_id = -1;
+    static stackchan::avatar::Emotion s_prev_emotion = stackchan::avatar::Emotion::Neutral;
+    agent->onMusicStart([]() {
+        // LISTENING removes the speaking modifier and keeps the idle motion off; its green LED is replaced below.
+        hal_bridge::set_display_status(Lang::Strings::LISTENING);
+        GetHAL().setRgbColor(0, 40, 0, 50);  // purple, like the dance app
+        GetHAL().refreshRgb();
+        LvglLockGuard lock;
+        auto& sc = GetStackChan();
+        if (sc.hasAvatar()) {
+            s_prev_emotion = sc.avatar().getEmotion();
+            sc.avatar().setEmotion(stackchan::avatar::Emotion::Happy);  // the avatar's real happy eyes
+        }
+        if (s_singing_modifier_id >= 0) sc.removeModifier(s_singing_modifier_id);
+        s_singing_modifier_id =
+            sc.addModifier(std::make_unique<stackchan::DanceModifier>(stackchan::DanceModifier::Singing, true));
+    });
+    agent->onMusicStop([]() {
+        {
+            LvglLockGuard lock;
+            if (s_singing_modifier_id >= 0) {
+                GetStackChan().removeModifier(s_singing_modifier_id);
+                s_singing_modifier_id = -1;
+            }
+            if (GetStackChan().hasAvatar()) GetStackChan().avatar().setEmotion(s_prev_emotion);
+        }
+        // STANDBY: mouth closed, calm idle motion again; then the agent goes Idle.
+        hal_bridge::set_display_status(Lang::Strings::STANDBY);
     });
 
     agent->onBeforeLlmInference([](const std::string& asr_text) -> std::string {

@@ -93,7 +93,28 @@ public:
         {{0, 0, 0, 100}, {0, 0, 0, 100}, {0, 0, 0, 0}, {0, 200}, {0, 200}, 1000},
     };
 
-    DanceModifier(const animation::KeyframeSequence& sequence) : _timeline(sequence, false)
+    /**
+     * @brief Singing (used by Becky's radio, played in a loop)
+     * - Gentle head sway left and right, a small nod
+     * - Mouth opening and closing in a steady rhythm
+     * - Eyes neutral (weight 100 = open): the happy look comes from the avatar's Happy emotion, set by the caller
+     */
+    inline static const animation::KeyframeSequence Singing = {
+        // Sway left, mouth open / closed / open
+        {{0, 0, 1550, 72}, {0, 0, -1550, 72}, {0, 0, 0, 70}, {-150, 150}, {-60, 150}, 380},
+        {{0, 0, 1550, 72}, {0, 0, -1550, 72}, {0, 0, 0, 20}, {-150, 150}, {-60, 150}, 380},
+        {{0, 0, 1550, 72}, {0, 0, -1550, 72}, {0, 0, 0, 65}, {-150, 150}, {-60, 150}, 380},
+        // Center
+        {{0, 0, 1550, 72}, {0, 0, -1550, 72}, {0, 0, 0, 25}, {0, 150}, {-30, 150}, 320},
+        // Sway right, mouth open / closed / open
+        {{0, 0, 1550, 72}, {0, 0, -1550, 72}, {0, 0, 0, 70}, {150, 150}, {-60, 150}, 380},
+        {{0, 0, 1550, 72}, {0, 0, -1550, 72}, {0, 0, 0, 20}, {150, 150}, {-60, 150}, 380},
+        {{0, 0, 1550, 72}, {0, 0, -1550, 72}, {0, 0, 0, 65}, {150, 150}, {-60, 150}, 380},
+        // Center
+        {{0, 0, 1550, 72}, {0, 0, -1550, 72}, {0, 0, 0, 25}, {0, 150}, {-30, 150}, 320},
+    };
+
+    DanceModifier(const animation::KeyframeSequence& sequence, bool loop = false) : _timeline(sequence, loop)
     {
         _timeline.start();
     }

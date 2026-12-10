@@ -1,0 +1,399 @@
+/*
+ * Becky radio player. See radio_player.h.
+ */
+#include "radio_player.h"
+
+#if RADIO_PLAYER
+
+#include "hal/hal.h"
+#include "hal_bridge.h"
+
+#include <board.h>
+#include <audio/audio_codec.h>
+#include <esp_heap_caps.h>
+#include <esp_http_client.h>
+#include <esp_log.h>
+#include <esp_timer.h>
+#include <esp_wifi.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/idf_additions.h>
+#include <freertos/stream_buffer.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstring>
+#include <utility>
+#include <vector>
+
+static const char* TAG = "radio";
+
+namespace {
+
+constexpr size_t kBufferBytes   = 768 * 1024;  // 24 s of audio (16 kHz mono = 32 KB/s), in PSRAM (the Wi-Fi can stall for 20-30 s)
+constexpr size_t kBufferFallbackBytes = 192 * 1024;  // used if the big block is not available
+constexpr size_t kPrebufferBytes = 32 * 1024;  // start playing after 1 s of audio
+constexpr int    kStreamRate     = 16000;      // what the Dell sends
+constexpr int    kCodecRate      = 24000;      // what the CoreS3 codec runs at (3 output samples per 2 input samples)
+constexpr size_t kChunkBytes    = 2048;        // 43 ms
+constexpr int kMaxConnectFails  = 60;      // x 2 s: keep trying for about 2 minutes (Wi-Fi outages, station restarts)
+constexpr int kGiveUpSilenceMs  = 120000;  // stop only after 2 minutes without audio
+constexpr int64_t kArmValidMs   = 60000;
+
+std::atomic<int64_t> g_armed_at_ms{0};
+std::atomic<bool> g_running{false};
+std::atomic<bool> g_stop{false};
+std::atomic<bool> g_reader_done{true};
+std::atomic<bool> g_watcher_done{true};
+std::atomic<bool> g_got_data{false};
+std::atomic<uint32_t> g_rx_bytes{0};     // received from the Dell (diagnostics)
+std::atomic<uint32_t> g_underruns{0};    // times the player found the buffer empty
+wifi_ps_type_t g_old_ps = WIFI_PS_MIN_MODEM;
+StreamBufferHandle_t g_buf = nullptr;
+std::function<void()> g_on_stopped;
+
+inline int64_t NowMs()
+{
+    return esp_timer_get_time() / 1000;
+}
+
+// Signal strength of the Wi-Fi link in dBm (0 if unknown); written to the log to find out what the stalls are.
+int WifiRssi()
+{
+    wifi_ap_record_t ap = {};
+    return esp_wifi_sta_get_ap_info(&ap) == ESP_OK ? ap.rssi : 0;
+}
+
+// Reads the Dell's stream and pushes it into the stream buffer. Reconnects a few times when the stream drops.
+void ReaderTask(void*)
+{
+    std::vector<uint8_t> chunk(kChunkBytes);
+    int fails = 0;
+    while (!g_stop && fails < kMaxConnectFails) {
+        esp_http_client_config_t cfg = {};
+        cfg.url                      = RADIO_STREAM_URL;
+        cfg.method                   = HTTP_METHOD_GET;
+        cfg.timeout_ms               = 5000;
+        cfg.buffer_size              = 2048;
+        cfg.disable_auto_redirect    = true;
+        cfg.keep_alive_enable        = false;
+        esp_http_client_handle_t client = esp_http_client_init(&cfg);
+        if (!client) {
+            fails++;
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            continue;
+        }
+        bool got_data_this_time = false;
+        if (esp_http_client_open(client, 0) == ESP_OK) {
+            esp_http_client_fetch_headers(client);
+            const int status = esp_http_client_get_status_code(client);
+            if (status == 200) {
+                ESP_LOGI(TAG, "stream connected");
+                int64_t last_rx_ms   = NowMs();
+                int64_t last_idle_log = 0;
+                while (!g_stop) {
+                    const int n = esp_http_client_read(client, reinterpret_cast<char*>(chunk.data()), chunk.size());
+                    if (n > 0) {
+                        if (NowMs() - last_rx_ms >= 2000) {
+                            ESP_LOGW(TAG, "data from the Dell again after %d ms (rssi %d dBm)", (int)(NowMs() - last_rx_ms),
+                                     WifiRssi());
+                        }
+                        last_rx_ms         = NowMs();
+                        got_data_this_time = true;
+                        g_got_data         = true;
+                        g_rx_bytes += n;
+                        size_t sent        = 0;
+                        while (sent < static_cast<size_t>(n) && !g_stop) {
+                            sent += xStreamBufferSend(g_buf, chunk.data() + sent, n - sent, pdMS_TO_TICKS(200));
+                        }
+                    } else if (n == 0) {
+                        break;  // the Dell closed the stream
+                    } else if (n == -ESP_ERR_HTTP_EAGAIN) {
+                        if (NowMs() - last_rx_ms >= 2000 && NowMs() - last_idle_log >= 4000) {
+                            last_idle_log = NowMs();
+                            ESP_LOGW(TAG, "no data from the Dell for %d ms (rssi %d dBm, buffered %u KB)",
+                                     (int)(NowMs() - last_rx_ms), WifiRssi(),
+                                     (unsigned)(xStreamBufferBytesAvailable(g_buf) / 1024));
+                        }
+                        if (NowMs() - last_rx_ms >= 20000) {
+                            ESP_LOGW(TAG, "no data for 20 s - dropping this connection and asking the Dell again");
+                            break;     // a half-dead connection after a Wi-Fi outage never recovers by itself
+                        }
+                        continue;  // read timeout, try again (re-check g_stop)
+                    } else {
+                        break;  // error
+                    }
+                }
+            } else {
+                ESP_LOGW(TAG, "stream request answered HTTP %d (no station selected?)", status);
+            }
+        } else {
+            ESP_LOGW(TAG, "stream connect failed");
+        }
+        esp_http_client_close(client);  // the Dell notices and stops ffmpeg
+        esp_http_client_cleanup(client);
+        if (g_stop) break;
+        fails = got_data_this_time ? 0 : fails + 1;
+        ESP_LOGW(TAG, "stream ended or lost, reconnect attempt %d of %d (rssi %d dBm)", fails, kMaxConnectFails, WifiRssi());
+        vTaskDelay(pdMS_TO_TICKS(2000));
+    }
+    g_reader_done = true;
+    vTaskDelete(nullptr);
+}
+
+// Touch on the screen or the head sensor ends the music. The screen is polled; the head comes as a signal.
+void WatcherTask(void*)
+{
+    // Ignore a touch that is still going on when the music starts (the finger that woke her up).
+    vTaskDelay(pdMS_TO_TICKS(1500));
+    int touched_samples = 0;
+    while (!g_stop) {
+        if (hal_bridge::get_touch_point().num > 0) {
+            if (++touched_samples >= 2) {
+                ESP_LOGI(TAG, "screen touched - stopping");
+                g_stop = true;
+                break;
+            }
+        } else {
+            touched_samples = 0;
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    g_watcher_done = true;
+    vTaskDelete(nullptr);
+}
+
+void PlayerTask(void*)
+{
+    auto* codec = Board::GetInstance().GetAudioCodec();
+    auto head_connection = GetHAL().onHeadPetGesture.connect([](HeadPetGesture g) {
+        if (g == HeadPetGesture::Press || g == HeadPetGesture::SwipeForward || g == HeadPetGesture::SwipeBackward) {
+            ESP_LOGI(TAG, "head touched - stopping");
+            g_stop = true;
+        }
+    });
+    if (codec) {
+
+        // Wait for about 1 s of audio (or the reader giving up).
+        const int64_t t0 = NowMs();
+        while (!g_stop && xStreamBufferBytesAvailable(g_buf) < kPrebufferBytes && !g_reader_done &&
+               NowMs() - t0 < 10000) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+        ESP_LOGI(TAG, "prebuffer: %u KB after %d ms (wanted %u KB)", (unsigned)(xStreamBufferBytesAvailable(g_buf) / 1024),
+                 (int)(NowMs() - t0), (unsigned)(kPrebufferBytes / 1024));
+
+        if (!g_stop && g_got_data) {
+            codec->SetOutputVolume(GetHAL().getSpeakerVolume());  // the volume the user has set; Becky never changes it
+            codec->EnableOutput(true);
+            ESP_LOGI(TAG, "playing (volume %d)", (int)GetHAL().getSpeakerVolume());
+
+            std::vector<uint8_t> raw(kChunkBytes);
+            std::vector<int16_t> samples;
+            std::vector<int16_t> silence(512, 0);
+            size_t have = 0;
+            int rs_phase = 0;  // resampler state
+            int rs_last  = 0;
+            int64_t last_data_ms = NowMs();
+            int64_t last_log_ms  = NowMs();
+            uint32_t last_rx     = g_rx_bytes;
+            while (!g_stop) {
+                if (NowMs() - last_log_ms >= 5000) {
+                    const uint32_t rx = g_rx_bytes;
+                    ESP_LOGI(TAG, "5 s: received %u KB (%u KB/s), buffered %u KB, underruns so far %u, rssi %d dBm",
+                             (unsigned)((rx - last_rx) / 1024), (unsigned)((rx - last_rx) / 5 / 1024),
+                             (unsigned)(xStreamBufferBytesAvailable(g_buf) / 1024), (unsigned)g_underruns, WifiRssi());
+                    last_rx     = rx;
+                    last_log_ms = NowMs();
+                }
+                const size_t n = xStreamBufferReceive(g_buf, raw.data() + have, raw.size() - have, pdMS_TO_TICKS(100));
+                have += n;
+                const size_t usable = have & ~static_cast<size_t>(1);
+                if (usable > 0) {
+                    // 16 kHz -> 24 kHz, linear interpolation: 3 output samples per 2 input samples.
+                    // 'rs_phase' (in thirds of an input sample) and 'rs_last' carry over between chunks.
+                    static_assert(kCodecRate * 2 == kStreamRate * 3, "resampler is written for 16 kHz -> 24 kHz");
+                    const int16_t* in = reinterpret_cast<const int16_t*>(raw.data());
+                    samples.clear();
+                    samples.reserve(usable / 2 * 3 / 2 + 3);
+                    for (size_t i = 0; i < usable / 2; i++) {
+                        const int cur = in[i];
+                        while (rs_phase < 3) {
+                            samples.push_back(static_cast<int16_t>(rs_last + (cur - rs_last) * rs_phase / 3));
+                            rs_phase += 2;
+                        }
+                        rs_phase -= 3;
+                        rs_last = cur;
+                    }
+                    codec->OutputData(samples);
+                    have -= usable;
+                    if (have) raw[0] = raw[usable];
+                    last_data_ms = NowMs();
+                } else if (n == 0) {
+                    if (g_reader_done) break;                    // station over, nothing left to play
+                    g_underruns++;
+                    codec->OutputData(silence);  // underrun: quiet instead of a buzz
+                    if (NowMs() - last_data_ms > kGiveUpSilenceMs) {
+                        ESP_LOGW(TAG, "no audio for %d s - giving up", kGiveUpSilenceMs / 1000);
+                        break;
+                    }
+                }
+            }
+            codec->EnableOutput(false);
+        } else if (!g_stop) {
+            ESP_LOGW(TAG, "no audio arrived from the Dell");
+        }
+    }
+    GetHAL().onHeadPetGesture.disconnect(head_connection);
+
+    // Stop everything and wait for the other tasks.
+    g_stop = true;
+    const int64_t t_wait = NowMs();
+    while ((!g_reader_done || !g_watcher_done) && NowMs() - t_wait < 8000) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    if (g_buf) {
+        vStreamBufferDeleteWithCaps(g_buf);
+        g_buf = nullptr;
+    }
+    esp_wifi_set_ps(g_old_ps);  // power save back on
+    ESP_LOGI(TAG, "stopped (received %u KB, underruns %u)", (unsigned)(g_rx_bytes / 1024), (unsigned)g_underruns);
+    g_running = false;
+    auto cb = g_on_stopped;
+    if (cb) cb();
+    vTaskDelete(nullptr);
+}
+
+}  // namespace
+
+void RadioPlayerArm()
+{
+    g_armed_at_ms = NowMs();
+}
+
+bool RadioPlayerTakeArmed()
+{
+    const int64_t at = g_armed_at_ms.exchange(0);
+    return at != 0 && NowMs() - at < kArmValidMs;
+}
+
+bool RadioPlayerStart(std::function<void()> on_stopped)
+{
+    if (g_running.exchange(true)) return false;
+    g_stop         = false;
+    g_got_data     = false;
+    g_reader_done  = false;
+    g_watcher_done = false;
+    g_on_stopped   = std::move(on_stopped);
+    g_rx_bytes     = 0;
+    g_underruns    = 0;
+    // Wi-Fi power save adds 100+ ms of delay per round trip, which with the small TCP window cannot sustain 48 KB/s.
+    // The device is on USB power while she plays music. Restored when the player stops.
+    esp_wifi_get_ps(&g_old_ps);
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    g_buf          = xStreamBufferCreateWithCaps(kBufferBytes, 1, MALLOC_CAP_SPIRAM);
+    if (!g_buf) g_buf = xStreamBufferCreateWithCaps(kBufferFallbackBytes, 1, MALLOC_CAP_SPIRAM);
+    if (!g_buf) {
+        ESP_LOGE(TAG, "no memory for the audio buffer");
+        esp_wifi_set_ps(g_old_ps);
+        g_running = false;
+        return false;
+    }
+    ESP_LOGI(TAG, "starting: %s", RADIO_STREAM_URL);
+    // Each "done" flag is false only while its task exists, so the wait below is exact even after a partial start.
+    g_reader_done  = true;
+    g_watcher_done = true;
+    bool ok = true;
+    g_reader_done = false;
+    if (xTaskCreate(ReaderTask, "radio_rx", 8192, nullptr, 2, nullptr) != pdPASS) {
+        g_reader_done = true;
+        ok            = false;
+    }
+    if (ok) {
+        g_watcher_done = false;
+        if (xTaskCreate(WatcherTask, "radio_touch", 3072, nullptr, 1, nullptr) != pdPASS) {
+            g_watcher_done = true;
+            ok             = false;
+        }
+    }
+    if (ok && xTaskCreate(PlayerTask, "radio_play", 6144, nullptr, 3, nullptr) != pdPASS) ok = false;
+    if (!ok) {
+        ESP_LOGE(TAG, "could not create the radio tasks");
+        g_stop = true;
+        const int64_t t_wait = NowMs();
+        while ((!g_reader_done || !g_watcher_done) && NowMs() - t_wait < 8000) vTaskDelay(pdMS_TO_TICKS(50));
+        vStreamBufferDeleteWithCaps(g_buf);
+        g_buf     = nullptr;
+        esp_wifi_set_ps(g_old_ps);
+        g_running = false;
+        return false;
+    }
+    return true;
+}
+
+void RadioPlayerStop()
+{
+    g_stop = true;
+}
+
+bool RadioPlayerActive()
+{
+    return g_running;
+}
+
+// ---- Wait chime: two soft sine notes with a smooth envelope (no clicks), played straight through the codec. ----
+namespace {
+constexpr int kCueAmplitude = 24000;  // of 32767 (about -2.7 dB): clearly audible; the loudness also follows the user's speaker volume
+std::atomic<bool> g_cue_running{false};
+
+void WaitCueTask(void*)
+{
+    auto* codec = Board::GetInstance().GetAudioCodec();
+    if (codec && !g_running) {
+        const float notes[2] = {880.0f, 1175.0f};  // the small speaker is much louder around 1 kHz than at 660 Hz
+        const int note_len = kCodecRate * 170 / 1000;
+        const int tail_len = kCodecRate * 60 / 1000;
+        std::vector<int16_t> pcm;
+        pcm.reserve(note_len * 2 + tail_len);
+        for (int n = 0; n < 2; n++) {
+            for (int i = 0; i < note_len; i++) {
+                const float env = 0.5f * (1.0f - cosf(2.0f * 3.14159265f * i / (note_len - 1)));  // 0 -> 1 -> 0
+                const float s   = sinf(2.0f * 3.14159265f * notes[n] * i / kCodecRate);
+                pcm.push_back(static_cast<int16_t>(s * env * kCueAmplitude));
+            }
+        }
+        pcm.insert(pcm.end(), tail_len, 0);
+        codec->SetOutputVolume(GetHAL().getSpeakerVolume());
+        codec->EnableOutput(true);
+        std::vector<int16_t> chunk;
+        for (size_t pos = 0; pos < pcm.size(); pos += 480) {
+            const size_t n = std::min<size_t>(480, pcm.size() - pos);
+            chunk.assign(pcm.begin() + pos, pcm.begin() + pos + n);
+            codec->OutputData(chunk);
+        }
+        if (!g_running) codec->EnableOutput(false);
+    }
+    g_cue_running = false;
+    vTaskDelete(nullptr);
+}
+}  // namespace
+
+void WaitCuePlay()
+{
+    if (g_running) return;
+    bool expected = false;
+    if (!g_cue_running.compare_exchange_strong(expected, true)) return;
+    if (xTaskCreate(WaitCueTask, "wait_cue", 4096, nullptr, 2, nullptr) != pdPASS) g_cue_running = false;
+}
+
+#else  // !RADIO_PLAYER
+
+void RadioPlayerArm() {}
+bool RadioPlayerTakeArmed() { return false; }
+bool RadioPlayerStart(std::function<void()>) { return false; }
+void RadioPlayerStop() {}
+bool RadioPlayerActive() { return false; }
+void WaitCuePlay() {}
+
+#endif

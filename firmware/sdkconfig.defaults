@@ -85,3 +85,9 @@ CONFIG_LV_BUILD_DEMOS=n
 # (comprehensive poisoning cost ~21 KB of internal RAM and silently stopped the wake-word task).
 CONFIG_HEAP_POISONING_DISABLED=y
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+# Becky radio: the default TCP receive window (4 segments, 5760 bytes) caps the stream at window/RTT and leaves no room for
+# fast retransmit, so a short Wi-Fi hiccup turned into 10-30 s stalls. 10 segments + SACK; costs a few KB of internal RAM
+# only while data is in flight.
+CONFIG_LWIP_TCP_WND_DEFAULT=14400
+CONFIG_LWIP_TCP_OOSEQ_MAX_PBUFS=8
+CONFIG_LWIP_TCP_SACK_OUT=y

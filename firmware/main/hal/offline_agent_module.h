@@ -54,6 +54,7 @@
 #include <vector>
 #include <functional>
 #include <mutex>
+#include <atomic>
 
 class OfflineAgentModule {
 public:
@@ -99,6 +100,10 @@ public:
     // pipeline's own SetChatMessage() behavior.
     using SpeechTextCallback = std::function<void(const std::string& text)>;
     void onSpeechText(SpeechTextCallback cb) { _speech_text_cb = cb; }
+    // Radio: called when the music starts (the agent stays in State::Speaking meanwhile) and when it has stopped, just
+    // before the agent returns to Idle. The avatar sings while it plays; the stop callback ends that animation.
+    void onMusicStart(std::function<void()> cb) { _music_start_cb = std::move(cb); }
+    void onMusicStop(std::function<void()> cb) { _music_stop_cb = std::move(cb); }
 
     // Optional: fired with the raw ASR text right before it's sent to
     // the LLM. Returns the text to actually send (unchanged, or with
@@ -137,6 +142,8 @@ private:
     State _state = State::Uninitialized;
     StateChangeCallback _state_change_cb;
     SpeechTextCallback _speech_text_cb;
+    std::function<void()> _music_start_cb;
+    std::function<void()> _music_stop_cb;
     PromptAugmentCallback _prompt_augment_cb;
 
     void setState(State newState);
@@ -216,6 +223,8 @@ private:
     uint32_t _vad_changed_ms = 0;      // when VAD last changed state
     bool _followup_hold_logged = false;  // log "keeping the window open" once per window
 
+    bool _music_active = false;                // radio playing: the agent stays in State::Speaking until it ends
+    std::atomic<bool> _music_ended{false};     // set by the radio player task when it has stopped
     bool _finish_queued = false;  // guards against melotts's duplicate finish signal (confirmed via testing: it sends finished:true twice)
 
     // Text-length-based estimate for when melotts's local playback (via
@@ -287,6 +296,7 @@ private:
     uint32_t _ext_turn_id = 0;             // poll task only
     bool _ext_pending = false;             // poll task only: waiting for the external answer of _ext_turn_id
     uint32_t _ext_started_ms = 0;
+    bool _ext_cue_played = false;          // poll task only: the "one moment" sound was played for this turn
     std::string _ext_question;             // the question of that turn
     std::string _local_after_speech;       // poll task only: question to give the on-module LLM when the announcement ends
     std::mutex _ext_mutex;                 // guards the result slot below
