@@ -1,0 +1,39 @@
+/*
+ * Becky radio player: plays the Dell's /radio/stream (raw 16 kHz mono 16-bit PCM, upsampled to the codec's 24 kHz) on the CoreS3 speaker.
+ *
+ * Flow: the Dell answers "play some jazz" with a spoken text ("Playing Jazz FM.") and the HTTP
+ * header X-Becky-Action: radio_play. dell_brain.cc calls RadioPlayerArm(); when that text has been spoken
+ * (OfflineAgentModule::handleMelottsFinished) the agent calls RadioPlayerStart(). The agent stays in State::Speaking
+ * while the music plays (wake words and recognition results are ignored then), and a touch on the screen or the
+ * head sensor stops it; the agent then returns to Idle (wake word).
+ */
+#pragma once
+
+#include <functional>
+
+#ifndef RADIO_PLAYER
+#define RADIO_PLAYER 1
+#endif
+
+#ifndef RADIO_STREAM_URL
+#define RADIO_STREAM_URL "http://192.168.50.100:8090/radio/stream"
+#endif
+
+// The Dell asked for the radio. Valid for 60 s (the announcement must be spoken first).
+void RadioPlayerArm();
+
+// True once if RadioPlayerArm() was called less than 60 s ago; clears the flag.
+bool RadioPlayerTakeArmed();
+
+// Starts the reader, player and touch watcher tasks. Returns false if already running or out of memory.
+// on_stopped is called once, from the player task, after everything has stopped (touch, stream lost, error).
+bool RadioPlayerStart(std::function<void()> on_stopped);
+
+// Asks the player to stop (safe from any task).
+void RadioPlayerStop();
+
+bool RadioPlayerActive();
+
+// Plays a short soft two-note chime on the CoreS3 speaker ("the Dell is still thinking"). Returns at once (own task).
+// Does nothing while the radio plays or while a chime is still sounding. Safe from any task; no Application audio service needed.
+void WaitCuePlay();

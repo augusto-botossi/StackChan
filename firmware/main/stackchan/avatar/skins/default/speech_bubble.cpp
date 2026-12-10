@@ -90,7 +90,7 @@ void DefaultSpeechBubble::setSpeech(std::string_view text)
             if ((c & 0xC0) != 0x80) chars++;  // count UTF-8 characters, not bytes
         }
         if (chars < 1) chars = 1;
-        const int kReadingCharsPerSecond = 12;
+        const int kReadingCharsPerSecond = 9;
         int px_per_second                = text_size.x * kReadingCharsPerSecond / chars;
         px_per_second                    = max(30, min(px_per_second, 160));
         lv_obj_set_style_anim_duration(_text->get(), lv_anim_speed((uint32_t)px_per_second), LV_PART_MAIN);

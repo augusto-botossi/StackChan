@@ -68,6 +68,7 @@ struct DellBrainResult {
     int sent_ms       = -1;     // until the request headers were sent
     int first_data_ms = -1;     // until the first response bytes arrived
     std::string error;          // esp_err name or short reason when !ok
+    std::string action;         // value of the X-Becky-Action response header ("radio_play"), empty if none
 };
 
 // Blocking. Call only from a task, never from the UI/mooncake loop or the offline agent poll task.

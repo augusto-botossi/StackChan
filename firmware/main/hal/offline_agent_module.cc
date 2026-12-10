@@ -1,5 +1,18 @@
 // offline_agent_module.cc
 #include "offline_agent_module.h"
+#include "board/radio_player.h"
+#include "board/hal_bridge.h"
+#include <assets/assets.h>
+
+// A short sound when the Dell has not answered yet, so the silence does not feel like a hang. Quick answers (time,
+// date, local sensors: about 1 s) never hear it. 0 turns it off.
+#ifndef OFFLINE_AGENT_EXT_CUE_MS
+#define OFFLINE_AGENT_EXT_CUE_MS 2500
+#endif
+// The agent gives up on the Dell: Wi-Fi wait 5 s + connect and first data (10 s each) must fit.
+#ifndef OFFLINE_AGENT_EXT_TIMEOUT_MS
+#define OFFLINE_AGENT_EXT_TIMEOUT_MS 25000
+#endif
 
 #include <ArduinoJson.hpp>
 #include <mooncake_log.h>
@@ -921,6 +934,16 @@ void OfflineAgentModule::update()
 
     // Re-link melotts a few seconds after a runaway answer was cut off (it was unlinked so the
     // looping text would stop being spoken - see handleLlmRunaway()).
+    // The radio has stopped (touch, lost stream, error): back to the wake word.
+    if (_music_active && _music_ended.load()) {
+        _music_active = false;
+        _music_ended  = false;
+        mclog::tagInfo(_tag, "Radio stopped - back to the wake word");
+        endFollowUpWindow();  // vad/asr stay dormant until the next wake word
+        if (_music_stop_cb) _music_stop_cb();
+        setState(State::Idle);
+    }
+
     // A turn spoken with requestSpeak() has ended (state left Speaking): link melotts back to the LLM shortly.
     if (_explicit_speech_turn && _state != State::Speaking) {
         _explicit_speech_turn = false;
@@ -965,6 +988,14 @@ void OfflineAgentModule::update()
             }
         }
         const uint32_t ext_now = esp_timer_get_time() / 1000;
+#if OFFLINE_AGENT_EXT_CUE_MS > 0
+        if (_ext_pending && !_ext_cue_played && _state == State::Processing &&
+            ext_now - _ext_started_ms > OFFLINE_AGENT_EXT_CUE_MS) {
+            _ext_cue_played = true;
+            mclog::tagInfo(_tag, "The Dell is still thinking after {} ms - playing the wait sound", ext_now - _ext_started_ms);
+            WaitCuePlay();  // own chime through the codec: the xiaozhi Application audio service does not run in this mode
+        }
+#endif
         if (have) {
             if (_state == State::Processing && _ext_pending && id == _ext_turn_id) {
                 _ext_pending = false;
@@ -980,9 +1011,9 @@ void OfflineAgentModule::update()
                 mclog::tagError(_tag, "Dropping a late external answer (turn {}, now turn {}, state {})", id,
                                 _ext_turn_id, (int)_state);
             }
-        } else if (_ext_pending && _state == State::Processing && ext_now - _ext_started_ms > 17000) {
+        } else if (_ext_pending && _state == State::Processing && ext_now - _ext_started_ms > OFFLINE_AGENT_EXT_TIMEOUT_MS) {
             // Safety net, shorter than the LLM stall watchdog (20 s): the worker should have answered long ago.
-            mclog::tagError(_tag, "External brain did not answer within 17 s");
+            mclog::tagError(_tag, "External brain did not answer within {} ms", (int)OFFLINE_AGENT_EXT_TIMEOUT_MS);
             _ext_pending = false;
             speakNow("I cannot reach the server.");
         }
@@ -1413,6 +1444,7 @@ void OfflineAgentModule::handleAsrResult(const std::string& text, bool finished)
         _ext_question = text;
         if (_external_brain_cb(_ext_turn_id, text)) {
             _ext_pending = true;
+            _ext_cue_played = false;
             _ext_started_ms = esp_timer_get_time() / 1000;
             mclog::tagInfo(_tag, "Question handed to the external brain (turn {})", _ext_turn_id);
             return;
@@ -1795,6 +1827,18 @@ void OfflineAgentModule::handleMelottsFinished(bool finished)
         mclog::tagInfo(_tag, "Announcement finished - answering the question with the on-module LLM: {}", question);
         startLocalTurn(question);
         return;
+    }
+    if (RadioPlayerTakeArmed()) {
+        // The Dell asked for the radio and the announcement is over: play it on the CoreS3 speaker. The agent stays in
+        // State::Speaking (wake words and recognition results are ignored there) until a touch ends the music.
+        mclog::tagInfo(_tag, "Announcement finished - starting the radio (touch the screen or the head to stop)");
+        _music_ended = false;
+        if (RadioPlayerStart([this]() { _music_ended = true; })) {
+            _music_active = true;
+            if (_music_start_cb) _music_start_cb();
+            return;
+        }
+        mclog::tagError(_tag, "Could not start the radio - back to listening");
     }
     mclog::tagInfo(_tag, "Speech playback complete (on Module LLM's own speaker) - entering follow-up window");
     setState(State::FollowUp);

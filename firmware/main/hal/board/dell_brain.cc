@@ -4,6 +4,7 @@
 #include "dell_brain.h"
 #include "hal/hal.h"
 #include "place_lookup.h"
+#include "radio_player.h"
 
 #include <board.h>
 #include <wifi_manager.h>
@@ -19,6 +20,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <strings.h>
 #include <new>
 
 #include <memory>
@@ -29,6 +31,10 @@
 
 #ifndef DELL_BRAIN_URL
 #define DELL_BRAIN_URL "http://192.168.50.100:8090/ask_text"
+#endif
+
+#ifndef DELL_BRAIN_ASK_TIMEOUT_MS
+#define DELL_BRAIN_ASK_TIMEOUT_MS 10000  // per socket operation; Wikipedia answers can take 3-5 s on the Dell
 #endif
 
 static const char* TAG = "dell_brain";
@@ -43,6 +49,7 @@ struct RxBuf {
     int64_t t_conn  = 0;
     int64_t t_sent  = 0;
     int64_t t_first = 0;
+    std::string action;  // X-Becky-Action response header
 };
 
 esp_err_t OnHttpEvent(esp_http_client_event_t* e)
@@ -55,6 +62,11 @@ esp_err_t OnHttpEvent(esp_http_client_event_t* e)
             break;
         case HTTP_EVENT_HEADERS_SENT:
             rx->t_sent = esp_timer_get_time();
+            break;
+        case HTTP_EVENT_ON_HEADER:
+            if (e->header_key && e->header_value && strcasecmp(e->header_key, "X-Becky-Action") == 0) {
+                rx->action = e->header_value;
+            }
             break;
         case HTTP_EVENT_ON_DATA:
             if (!rx->t_first) rx->t_first = esp_timer_get_time();
@@ -148,6 +160,7 @@ DellBrainResult DellBrainAsk(const DellFacts& facts, const std::string& question
     if (rx.t_conn) res.connect_ms = (int)((rx.t_conn - t0) / 1000);
     if (rx.t_sent) res.sent_ms = (int)((rx.t_sent - t0) / 1000);
     if (rx.t_first) res.first_data_ms = (int)((rx.t_first - t0) / 1000);
+    res.action = rx.action;
 
     if (err != ESP_OK) {
         res.error = esp_err_to_name(err);
@@ -261,10 +274,11 @@ void HandleJob(const Job& job)
     const int64_t t0 = esp_timer_get_time();
     std::string answer;
     DellBrainResult r;
-    // Budget: Wi-Fi wait <= 5 s, then one request (5 s per socket operation). The agent gives up after 17 s.
+    // Budget: Wi-Fi wait <= 5 s, then one request (DELL_BRAIN_ASK_TIMEOUT_MS = 10 s per socket operation). The agent gives
+    // up after 25 s (OFFLINE_AGENT_EXT_TIMEOUT_MS).
     if (EnsureWifi(5000)) {
         DellFacts facts = CollectFacts();
-        r               = DellBrainAsk(facts, job.question, answer, 5000);
+        r               = DellBrainAsk(facts, job.question, answer, DELL_BRAIN_ASK_TIMEOUT_MS);
     } else {
         r.error = "no Wi-Fi";
     }
@@ -274,6 +288,10 @@ void HandleJob(const Job& job)
         ESP_LOGI(TAG, "turn %u OK total=%d (request %d, connect %d, first_data %d) ms answer=\"%s\"",
                  (unsigned)job.turn_id, elapsed, r.total_ms, r.connect_ms, r.first_data_ms, answer.c_str());
         g_failures = 0;
+        if (r.action == "radio_play") {
+            ESP_LOGI(TAG, "turn %u: the Dell asks for the radio", (unsigned)job.turn_id);
+            RadioPlayerArm();  // the agent starts the stream when the announcement has been spoken
+        }
         GetHAL().deliverBrainResult(job.turn_id, answer, false);
         return;
     }
