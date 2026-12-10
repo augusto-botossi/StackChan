@@ -22,6 +22,43 @@ def guard(question, raw, facts=None):
     return bs.guard_answer(question, facts_text, raw)
 
 
+class ParseTitleTests(unittest.TestCase):
+    def test_titles(self):
+        self.assertEqual(bs.parse_title("Mount Everest"), "Mount Everest")
+        self.assertEqual(bs.parse_title('"Mount Everest".'), "Mount Everest")
+        self.assertEqual(bs.parse_title("Title: Nile\nBecause it is long"), "Nile")
+        self.assertEqual(bs.parse_title("Mercury (planet)"), "Mercury (planet)")
+
+    def test_no_title(self):
+        for t in ("none", "None.", "", None, "I think the answer is probably a long sentence about rivers", "0"):
+            self.assertIsNone(bs.parse_title(t), t)
+
+
+class ParseTitlesTests(unittest.TestCase):
+    def test_two_titles(self):
+        self.assertEqual(bs.parse_titles("Highest point on Earth; Mount Everest"), ["Highest point on Earth", "Mount Everest"])
+        self.assertEqual(bs.parse_titles("Mount Everest"), ["Mount Everest"])
+        self.assertEqual(bs.parse_titles("Nile\nNile; Blue Nile; White Nile"), ["Nile", "Blue Nile"])
+
+    def test_none(self):
+        self.assertEqual(bs.parse_titles("none"), [])
+        self.assertEqual(bs.parse_titles(""), [])
+        self.assertEqual(bs.parse_titles(None), [])
+
+
+class ParseChoiceTests(unittest.TestCase):
+    def test_numbers(self):
+        self.assertEqual(bs.parse_choice("2"), 1)
+        self.assertEqual(bs.parse_choice(" 1. "), 0)
+        self.assertEqual(bs.parse_choice("Article 3 is best"), 2)
+
+    def test_none(self):
+        self.assertIsNone(bs.parse_choice("0"))
+        self.assertIsNone(bs.parse_choice(""))
+        self.assertIsNone(bs.parse_choice("none"))
+        self.assertIsNone(bs.parse_choice(None))
+
+
 class GuardTests(unittest.TestCase):
     """Answers that really came back from the models in our test runs."""
 
@@ -138,6 +175,10 @@ class FactRoutingTests(unittest.TestCase):
         text = self.facts("Is the air good?")
         self.assertIn("CO2 level here is 450 ppm (good)", text)
         self.assertIn("humidity here is 45 percent (comfortable)", text)
+
+    def test_window_question_attaches_co2(self):
+        self.assertIn("CO2 level here is 450 ppm (good)", self.facts("Should I open the window?"))
+        self.assertIn("CO2 level here is 450 ppm (good)", self.facts("Is it stuffy in here?"))
 
     def test_altitude(self):
         self.assertEqual(self.facts("How high are we?"), "The altitude here is 199 meters (low).")
@@ -261,6 +302,390 @@ class EndToEndTests(unittest.TestCase):
         out = dead.ask({"question": "Hello!"})
         self.assertFalse(out["ok"])
         self.assertEqual(out["answer"], bs.FALLBACK_ERROR)
+
+
+class FakeWiki:
+    def __init__(self, hit=None, boom=False):
+        self.hit, self.boom = hit, boom
+
+    def lookup(self, question):
+        if self.boom:
+            raise RuntimeError("broken zim")
+        return self.hit
+
+
+def wiki_hit(passage, title="Article"):
+    return {"topic": title.lower(), "title": title, "passage": passage, "ms": 12}
+
+
+class WikiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.fake = HTTPServer(("127.0.0.1", 0), FakeOllama)
+        threading.Thread(target=cls.fake.serve_forever, daemon=True).start()
+        cls.url = "http://127.0.0.1:%d" % cls.fake.server_port
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.fake.shutdown()
+
+    def becky(self, wiki):
+        return bs.Becky("test-model", self.url, bs.SYSTEM_PROMPT + bs.WIKI_PROMPT_ADDENDUM, timeout=5, wiki=wiki)
+
+    def test_passage_replaces_local_facts_and_is_logged(self):
+        FakeOllama.reply = "The Eiffel Tower is 330 metres tall."
+        w = FakeWiki(wiki_hit("The Eiffel Tower is a lattice tower in Paris. The tower is 330 metres tall.", "Eiffel Tower"))
+        out = self.becky(w).ask({"question": "How tall is the Eiffel Tower?", "facts": FACTS})
+        self.assertEqual(out["answer"], "The Eiffel Tower is 330 metres tall.")
+        self.assertEqual(out["wiki"]["title"], "Eiffel Tower")
+        sent = FakeOllama.last_body["messages"][1]["content"]
+        self.assertTrue(sent.startswith("How tall is the Eiffel Tower? From Wikipedia: The Eiffel Tower is a lattice"))
+        self.assertNotIn("Friedrichsdorf", sent)
+
+    def test_invented_number_is_still_refused(self):
+        FakeOllama.reply = "The Eiffel Tower is 400 metres tall."
+        w = FakeWiki(wiki_hit("The Eiffel Tower is a lattice tower in Paris. The tower is 330 metres tall.", "Eiffel Tower"))
+        out = self.becky(w).ask({"question": "How tall is the Eiffel Tower?", "facts": FACTS})
+        self.assertEqual(out["answer"], bs.REFUSAL)
+
+    def test_thousands_comma_is_accepted_only_with_wikipedia(self):
+        FakeOllama.reply = "The Zugspitze is 2962 metres high."
+        w = FakeWiki(wiki_hit("The Zugspitze, at 2,962 m above sea level, is the highest mountain in Germany.", "Zugspitze"))
+        out = self.becky(w).ask({"question": "How high is the Zugspitze?", "facts": FACTS})
+        self.assertEqual(out["answer"], "The Zugspitze is 2962 metres high.")
+        self.assertEqual(bs.guard_answer("How high is the Zugspitze?", "The Zugspitze, at 2,962 m.", "It is 2962 metres high.")[0], bs.REFUSAL)
+
+    def test_name_with_the_same_stem_is_accepted_but_a_new_name_is_not(self):
+        passage = "Pele was born in Brazil and played football as a forward."
+        FakeOllama.reply = "Pele was a Brazilian footballer."
+        out = self.becky(FakeWiki(wiki_hit(passage, "Pele"))).ask({"question": "Who was Pele?"})
+        self.assertEqual(out["answer"], "Pele was a Brazilian footballer.")
+        FakeOllama.reply = "Pele played for Santos."
+        out = self.becky(FakeWiki(wiki_hit(passage, "Pele"))).ask({"question": "Who was Pele?"})
+        self.assertEqual(out["answer"], bs.REFUSAL)
+        # without the Wikipedia flag the stem rule is off
+        self.assertEqual(bs.guard_answer("Who was Pele?", passage, "Pele was a Brazilian footballer.")[0], bs.REFUSAL)
+
+    def test_no_hit_uses_local_facts_as_before(self):
+        FakeOllama.reply = "We are near Friedrichsdorf, Germany."
+        out = self.becky(FakeWiki(None)).ask({"question": "Which town are we in?", "facts": FACTS})
+        self.assertNotIn("wiki", out)
+        self.assertEqual(FakeOllama.last_body["messages"][1]["content"],
+                         "Which town are we in? We are near Friedrichsdorf, Germany.")
+
+    def test_broken_wiki_does_not_break_becky(self):
+        FakeOllama.reply = "We are near Friedrichsdorf, Germany."
+        out = self.becky(FakeWiki(boom=True)).ask({"question": "Which town are we in?", "facts": FACTS})
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["answer"], "We are near Friedrichsdorf, Germany.")
+
+    def test_prompt_addendum_only_when_enabled(self):
+        self.assertNotIn("Wikipedia", bs.SYSTEM_PROMPT)
+        self.assertIn("From Wikipedia", bs.WIKI_PROMPT_ADDENDUM)
+
+
+class OpenRouteTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.fake = HTTPServer(("127.0.0.1", 0), FakeOllama)
+        threading.Thread(target=cls.fake.serve_forever, daemon=True).start()
+        cls.url = "http://127.0.0.1:%d" % cls.fake.server_port
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.fake.shutdown()
+
+    def becky(self, wiki=None, open_knowledge=True):
+        return bs.Becky("test-model", self.url, bs.SYSTEM_PROMPT + bs.WIKI_PROMPT_ADDENDUM, timeout=5, wiki=wiki,
+                        open_knowledge=open_knowledge)
+
+    def test_detection(self):
+        for q in ["How many states are there in the United States of America?", "What is the highest mountain in the world?",
+                  "What is the largest country in the world?", "Why is the sky blue?", "How does a rainbow form?",
+                  "How many countries are in the European Union?", "What is the tallest mountain?"]:
+            with self.subTest(q=q):
+                self.assertTrue(bs.is_open_question(q))
+        for q in ["Who was Albert Einstein?", "How tall is the Eiffel Tower?", "What is the capital of Brazil?",
+                  "Why is it so cold here?", "Why is the air stuffy?", "What is the time?", "How many people live in Kronberg?",
+                  "Play some music", "What is five plus seven?"]:
+            with self.subTest(q=q):
+                self.assertFalse(bs.is_open_question(q))
+
+    def test_open_answer_uses_own_knowledge_and_keeps_numbers_and_names(self):
+        FakeOllama.reply = "There are 50 states in the United States of America."
+        w = FakeWiki(wiki_hit("Should not be used.", "United States"))
+        out = self.becky(w).ask({"question": "How many states are there in the United States of America?", "facts": FACTS})
+        self.assertEqual(out["answer"], FakeOllama.reply)
+        self.assertEqual(out["route"], "open")
+        self.assertNotIn("wiki", out)
+        self.assertEqual(FakeOllama.last_body["messages"][0]["content"], bs.OPEN_PROMPT)
+        self.assertEqual(FakeOllama.last_body["messages"][1]["content"], "How many states are there in the United States of America?")
+
+    def test_why_we_is_general(self):
+        for q in ["Why do we have seasons?", "Why do we get hiccups?", "Why do we dream?"]:
+            with self.subTest(q=q):
+                self.assertTrue(bs.is_open_question(q))
+        for q in ["Why is it cold here?", "Why are you so slow?", "Why is that so loud?"]:
+            with self.subTest(q=q):
+                self.assertFalse(bs.is_open_question(q))
+
+    def test_open_guard_keeps_whole_sentences(self):
+        raw = ("A refrigerator uses a refrigerant to absorb heat from the inside and release it outside through a cycle of "
+               "compression and expansion. This process keeps the interior cold while the back of the unit gets warm and "
+               "the compressor hums along quietly.")
+        text, actions = bs.guard_answer("How does a refrigerator work?", "", raw, open_=True)
+        self.assertTrue(text.endswith("expansion."))
+        self.assertIn("kept_whole_sentences", actions)
+
+    def test_open_guard_drops_unfinished_sentence(self):
+        raw = "Rainbows form when light is refracted in water drops. Each color bends by a different"
+        text, actions = bs.guard_answer("How does a rainbow form?", "", raw, open_=True)
+        self.assertEqual(text, "Rainbows form when light is refracted in water drops.")
+        self.assertIn("dropped_unfinished_sentence", actions)
+
+    def test_arithmetic_by_code(self):
+        self.assertEqual(bs.try_arithmetic("What is twenty-eight times eight?"), "Twenty-eight times eight is two hundred twenty-four.")
+        self.assertEqual(bs.try_arithmetic("What is five plus seven?"), "Five plus seven is twelve.")
+        self.assertEqual(bs.try_arithmetic("what is 90 divided by 4"), "Ninety divided by four is 22.5.")
+        self.assertEqual(bs.try_arithmetic("What is ten divided by zero?"), "I can't divide by zero.")
+        self.assertIsNone(bs.try_arithmetic("What is the time?"))
+        self.assertIsNone(bs.try_arithmetic("What is a plus sign?"))
+
+    def test_broad_fallback(self):
+        for q in ["Which city is the capital of Finland?", "Do you know which city is the capital of Chile?",
+                  "How many continents are there?", "Please how high is K2?", "Can you tell me who directed Jaws?"]:
+            with self.subTest(q=q):
+                self.assertTrue(bs.is_open_fallback(q))
+        for q in ["Where are we?", "What town are we in?", "How are you?", "What is your name?", "How far is Frankfurt?",
+                  "Who is the mayor of Steinbach?", "Who is the president of Brazil?", "Is it cold?", "What is the temperature?",
+                  "How many people live in Kronberg?", "Tell me a joke.", "What is the weather tomorrow?"]:
+            with self.subTest(q=q):
+                self.assertFalse(bs.is_open_fallback(q))
+
+    def test_asr_in_slip(self):
+        self.assertEqual(bs.clean_asr("In how many states are there in the United States of America?"),
+                         "how many states are there in the United States of America?")
+        self.assertEqual(bs.clean_asr("In Germany it rains."), "In Germany it rains.")
+
+    def test_unanswering_article_retries_with_the_model(self):
+        calls = []
+        b = self.becky(FakeWiki(wiki_hit("South Korea is a country in East Asia.", "South Korea")))
+        orig = b.call_model
+        replies = iter(["I don't know that.", "The currency of South Korea is the won."])
+
+        def fake(user_message, timeout=None, system=None, num_predict=None):
+            calls.append((user_message, system))
+            FakeOllama.reply = next(replies)
+            return orig(user_message, timeout, system, num_predict)
+        b.call_model = fake
+        out = b.ask({"question": "What is the currency of South Korea?", "facts": FACTS})
+        self.assertEqual(out["answer"], "The currency of South Korea is the won.")
+        self.assertEqual(out["route"], "open-retry")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][1], bs.OPEN_PROMPT)
+
+    def test_population_is_not_retried(self):
+        FakeOllama.reply = "I don't know that."
+        b = self.becky(FakeWiki(wiki_hit("Kronberg is a town in Hesse.", "Kronberg im Taunus")))
+        out = b.ask({"question": "How many people live in Kronberg im Taunus?", "facts": FACTS})
+        self.assertEqual(out["answer"], bs.REFUSAL)
+        self.assertNotIn("route", out)
+
+    def test_open_idk_stays_idk(self):
+        FakeOllama.reply = "I don't know."
+        out = self.becky(FakeWiki(None)).ask({"question": "Why is the sky blue?", "facts": FACTS})
+        self.assertEqual(out["answer"], bs.REFUSAL)
+
+    def test_no_article_falls_back_to_the_model(self):
+        FakeOllama.reply = "Berlin."
+        out = self.becky(FakeWiki(None)).ask({"question": "What is the capital of Germany?", "facts": FACTS})
+        self.assertEqual(out.get("route"), "open")
+        self.assertEqual(out["answer"], "Berlin.")
+
+    def test_article_found_stays_on_wikipedia(self):
+        FakeOllama.reply = "The Eiffel Tower is 330 metres tall."
+        w = FakeWiki(wiki_hit("The Eiffel Tower is a lattice tower in Paris. The tower is 330 metres tall.", "Eiffel Tower"))
+        out = self.becky(w).ask({"question": "How tall is the Eiffel Tower?", "facts": FACTS})
+        self.assertNotIn("route", out)
+        self.assertEqual(out["wiki"]["title"], "Eiffel Tower")
+
+    def test_sensor_question_is_never_open(self):
+        FakeOllama.reply = "We are near Friedrichsdorf, Germany."
+        out = self.becky(FakeWiki(None)).ask({"question": "Where are we?", "facts": FACTS})
+        self.assertNotIn("route", out)
+
+    def test_off_by_default_and_by_flag(self):
+        FakeOllama.reply = "There are 50 states."
+        out = self.becky(FakeWiki(None), open_knowledge=False).ask(
+            {"question": "How many states are there in the United States of America?", "facts": FACTS})
+        self.assertNotIn("route", out)
+        self.assertEqual(out["answer"], bs.REFUSAL)       # old behaviour: the number was not supplied
+
+
+
+class InitialsTests(unittest.TestCase):
+    def test_initials_are_not_sentence_ends(self):
+        self.assertEqual(bs.split_sentences("J. J. Thomson discovered the electron in 1897."),
+                         ["J. J. Thomson discovered the electron in 1897."])
+        self.assertEqual(bs.split_sentences("It was written by J. R. R. Tolkien. He was born in 1892."),
+                         ["It was written by J. R. R. Tolkien.", "He was born in 1892."])
+
+    def test_real_sentences_still_split(self):
+        self.assertEqual(bs.split_sentences("Paris is big. London is bigger! Is Rome?"),
+                         ["Paris is big.", "London is bigger!", "Is Rome?"])
+
+    def test_guard_keeps_the_whole_answer_with_initials(self):
+        facts = "From Wikipedia: The electron is a subatomic particle. It was discovered by J. J. Thomson in 1897."
+        out, actions = bs.guard_answer("Who discovered the electron?", facts,
+                                       "J. J. Thomson discovered the electron in 1897.", wiki=True)
+        self.assertEqual(out, "J. J. Thomson discovered the electron in 1897.")
+        self.assertNotIn("cut_to_2_sentences", actions)
+
+    def test_three_real_sentences_are_still_cut_to_two(self):
+        out, actions = bs.guard_answer("Why is the sky blue?", "", "Light scatters. Blue scatters most. We see blue. Really.", open_=True)
+        self.assertIn("cut_to_2_sentences", actions)
+
+
+# --- smoke test: both model backends, including the 40-token retry ----------------------------------
+class RecordingModelServer(BaseHTTPRequestHandler):
+    """Answers /api/chat (Ollama), /v1/chat/completions (OpenAI style) and the two reachability GETs;
+    records every request as (method, path, json body)."""
+    log = []
+    replies = []
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))).decode("utf-8"))
+        RecordingModelServer.log.append(("POST", self.path, body))
+        text = RecordingModelServer.replies.pop(0) if RecordingModelServer.replies else "Okay."
+        if self.path == "/api/chat":
+            out = {"message": {"role": "assistant", "content": text}, "eval_count": 7}
+        elif self.path == "/v1/chat/completions":
+            out = {"choices": [{"message": {"role": "assistant", "content": text}}], "usage": {"completion_tokens": 7}}
+        else:
+            self.send_response(404)
+            self.end_headers()
+            return
+        data = json.dumps(out).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        RecordingModelServer.log.append(("GET", self.path, None))
+        ok = self.path in ("/api/version", "/v1/models")
+        data = b"{}"
+        self.send_response(200 if ok else 404)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *a):
+        pass
+
+
+class BackendSmokeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = HTTPServer(("127.0.0.1", 0), RecordingModelServer)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.url = "http://127.0.0.1:%d" % cls.server.server_port
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+
+    def setUp(self):
+        RecordingModelServer.log = []
+        RecordingModelServer.replies = []
+
+    def becky(self, backend, url=None, wiki=None, think=False):
+        return bs.Becky("test-model", url or self.url, bs.SYSTEM_PROMPT + bs.WIKI_PROMPT_ADDENDUM, timeout=5,
+                        think=think, wiki=wiki, open_knowledge=True, backend=backend)
+
+    def posts(self):
+        return [(p, b) for m, p, b in RecordingModelServer.log if m == "POST"]
+
+    def test_new_defaults(self):
+        b = bs.Becky("m", "http://x", "p")
+        self.assertEqual((b.temperature, b.num_predict, b.backend), (0.0, 45, "ollama"))
+        self.assertEqual(bs.RETRY_NUM_PREDICT, 40)
+
+    def test_ollama_payload(self):
+        RecordingModelServer.replies = ["Berlin."]
+        resp = self.becky("ollama").call_model("What is the capital of Germany?")
+        self.assertEqual(resp["message"]["content"], "Berlin.")
+        path, body = self.posts()[0]
+        self.assertEqual(path, "/api/chat")
+        self.assertEqual(body["options"], {"temperature": 0.0, "num_predict": 45})
+        self.assertIs(body["think"], False)
+        self.assertEqual(body["keep_alive"], -1)
+        self.assertNotIn("max_tokens", body)
+
+    def test_openai_payload(self):
+        RecordingModelServer.replies = ["Berlin."]
+        resp = self.becky("openai").call_model("What is the capital of Germany?")
+        self.assertEqual(resp["message"]["content"], "Berlin.")
+        self.assertEqual(resp["eval_count"], 7)
+        path, body = self.posts()[0]
+        self.assertEqual(path, "/v1/chat/completions")
+        self.assertEqual((body["temperature"], body["max_tokens"]), (0.0, 45))
+        self.assertEqual(body["reasoning_effort"], "none")
+        self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertNotIn("options", body)
+        self.assertEqual(body["messages"][0]["role"], "system")
+
+    def test_openai_url_with_v1_suffix_and_no_thinking_fields_when_think_unset(self):
+        RecordingModelServer.replies = ["Berlin."]
+        self.becky("openai", url=self.url + "/v1", think=None).call_model("Q?")
+        path, body = self.posts()[0]
+        self.assertEqual(path, "/v1/chat/completions")
+        self.assertNotIn("reasoning_effort", body)
+        self.assertNotIn("chat_template_kwargs", body)
+
+    def test_reachability_uses_the_right_endpoint(self):
+        self.assertTrue(self.becky("ollama").ollama_reachable())
+        self.assertTrue(self.becky("openai").ollama_reachable())
+        self.assertTrue(self.becky("openai", url=self.url + "/v1").ollama_reachable())
+        self.assertEqual([p for m, p, b in RecordingModelServer.log if m == "GET"],
+                         ["/api/version", "/v1/models", "/v1/models"])
+
+    def test_helper_calls_use_the_backend_too(self):
+        RecordingModelServer.replies = ["Mount Everest", "2"]
+        b = self.becky("openai")
+        self.assertEqual(b.propose_article("What is the highest mountain?"), ["Mount Everest"])
+        self.assertEqual(b.choose_article("Which?", ["A", "B"]), 1)
+        sizes = [body["max_tokens"] for path, body in self.posts()]
+        self.assertEqual(sizes, [24, 4])
+
+    def _retry_sizes(self, backend):
+        RecordingModelServer.replies = ["I don't know that.", "The currency of South Korea is the won."]
+        w = FakeWiki(wiki_hit("South Korea is a country in East Asia.", "South Korea"))
+        out = self.becky(backend, wiki=w).ask({"question": "What is the currency of South Korea?", "facts": FACTS})
+        self.assertEqual(out["route"], "open-retry")
+        self.assertEqual(out["answer"], "The currency of South Korea is the won.")
+        posts = self.posts()
+        self.assertEqual(len(posts), 2)
+        key = "max_tokens" if backend == "openai" else None
+        return [(b[key] if key else b["options"]["num_predict"]) for p, b in posts], posts
+
+    def test_retry_payload_is_capped_at_40_ollama(self):
+        sizes, posts = self._retry_sizes("ollama")
+        self.assertEqual(sizes, [45, 40])
+        self.assertEqual(posts[1][1]["messages"][0]["content"], bs.OPEN_PROMPT)
+
+    def test_retry_payload_is_capped_at_40_openai(self):
+        sizes, posts = self._retry_sizes("openai")
+        self.assertEqual(sizes, [45, 40])
+        self.assertEqual(posts[1][1]["messages"][0]["content"], bs.OPEN_PROMPT)
+
+    def test_retry_never_raises_a_small_cap(self):
+        RecordingModelServer.replies = ["I don't know that.", "The won."]
+        b = self.becky("ollama", wiki=FakeWiki(wiki_hit("South Korea is a country.", "South Korea")))
+        b.num_predict = 30
+        b.ask({"question": "What is the currency of South Korea?", "facts": FACTS})
+        self.assertEqual([x["options"]["num_predict"] for p, x in self.posts()], [30, 30])
 
 
 if __name__ == "__main__":

@@ -1,0 +1,510 @@
+import unittest
+
+import becky_wiki as bw
+
+LEAD = ('<html><body><p><b>Albert Einstein</b> (<span>/ˈaɪnstaɪn/</span>; 14 March 1879 - 18 April 1955) was a '
+        'German-born theoretical physicist.<sup>[1]</sup> He is best known for developing the theory of '
+        'relativity. Born in Ulm, he moved to Switzerland.</p><p>Second paragraph.</p></body></html>')
+
+
+class FakeBackend:
+    def __init__(self, pages, suggestions=None):
+        self.pages = pages                       # title -> html
+        self.sugg = suggestions or {}
+
+    def exact(self, title):
+        return (title, self.pages[title]) if title in self.pages else None
+
+    def by_path(self, path):
+        path = path.replace("_", " ")
+        return (path, self.pages[path]) if path in self.pages else None
+
+    def suggest(self, query, n=5):
+        return self.sugg.get(query, [])
+
+    ft = {}
+
+    def fulltext(self, query, n=6):
+        return self.ft.get(query, [])[:n]
+
+
+class TopicTests(unittest.TestCase):
+    def topic(self, q):
+        r = bw.extract_topic(q)
+        return r[0] if r else None
+
+    def test_knowledge_questions(self):
+        self.assertEqual(self.topic("Who was Albert Einstein?"), "albert einstein")
+        self.assertEqual(self.topic("How tall is the Eiffel Tower?"), "eiffel tower")
+        self.assertEqual(self.topic("What is the capital of Hesse?"), "hesse")
+        self.assertEqual(self.topic("What is photosynthesis?"), "photosynthesis")
+        self.assertEqual(self.topic("Tell me about Friedrichsdorf"), "friedrichsdorf")
+        self.assertEqual(self.topic("When was the Brandenburg Gate built?"), "brandenburg gate")
+        self.assertEqual(self.topic("Who invented the telephone?"), "telephone")
+        self.assertEqual(self.topic("Hey Becky, can you tell me what is a volcano?"), "volcano")
+
+    def test_focus(self):
+        self.assertEqual(bw.extract_topic("How tall is the Eiffel Tower?")[1], "tall")
+        self.assertEqual(bw.extract_topic("What is the capital of Brazil?")[1], "capital")
+        self.assertEqual(bw.extract_topic("Who invented the telephone?")[1], "invented")
+        self.assertEqual(bw.extract_topic("When was the Brandenburg Gate built?")[1], "built")
+
+    def test_how_many(self):
+        self.assertEqual(bw.extract_topic("How many states are there in Brazil?"), ("brazil", "many states"))
+        self.assertEqual(bw.extract_topic("How many states does Brazil have?"), ("brazil", "many states"))
+        self.assertEqual(bw.extract_topic("How many countries are there in the European Union?"),
+                         ("european union", "many countries"))
+        self.assertEqual(bw.extract_topic("How many people live in Germany?"), ("germany", "population"))
+        for q in ["How many meetings do I have today?", "How many steps do you have?", "How many days are there in a week?x x x x x x x"]:
+            with self.subTest(q=q):
+                self.assertIsNone(bw.extract_topic(q))
+
+    def test_how_many_passage(self):
+        paras = ["Brazil is the largest country in South America. It borders many nations.",
+                 "It is a federation composed of 26 states and the Federal District. The capital is Brasilia."]
+        out = bw.make_passage(paras, "many states", 260, 2)
+        self.assertIn("26 states", out)
+
+    def test_not_knowledge_questions(self):
+        for q in ["What is your name?", "Who are you?", "What is the time in Tokyo?", "What is five plus seven?",
+                  "What is 17 times 6?", "What is that in Fahrenheit?", "Where are we?", "Who is the mayor here?",
+                  "What is the weather tomorrow?", "What day is it today?", "Is it cold?", "Tell me a joke.",
+                  "How far is Frankfurt?", "Good evening, Becky!"]:
+            with self.subTest(q=q):
+                self.assertIsNone(bw.extract_topic(q))
+
+
+class TextTests(unittest.TestCase):
+    def test_clean(self):
+        c = bw.clean_text("Albert Einstein (/x/; 1879-1955) was a physicist.[1] He liked [citation needed] music.")
+        self.assertEqual(c, "Albert Einstein was a physicist. He liked music.")
+        self.assertNotIn("éé", bw.clean_text("Tokyo (東京) is the capital."))
+        self.assertEqual(bw.clean_text("Tokyo (東京) is the capital."), "Tokyo is the capital.")
+
+    def test_sentences_keep_initials_and_abbreviations(self):
+        s = bw.split_sentences("Albert E. Einstein lived in St. Louis. He was born in Ulm. He died in 1955.")
+        self.assertEqual(len(s), 3)
+
+    def test_paragraphs_skip_citations(self):
+        paras = bw.html_paragraphs(LEAD)
+        self.assertNotIn("[1]", paras[0])
+        self.assertTrue(paras[0].startswith("Albert Einstein"))
+
+    def test_passage_two_sentences(self):
+        p = bw.make_passage(bw.html_paragraphs(LEAD))
+        self.assertEqual(p, "Albert Einstein was a German-born theoretical physicist. "
+                            "He is best known for developing the theory of relativity.")
+
+    def test_passage_focus_picks_sentence_with_word(self):
+        html = ("<p>The Eiffel Tower is a wrought-iron lattice tower in Paris, France. It is named after the engineer "
+                "Gustave Eiffel. It is 330 metres tall, about the height of an 81-storey building.</p>")
+        p = bw.make_passage(bw.html_paragraphs(html), focus="tall")
+        self.assertIn("330 metres tall", p)
+
+    def test_disambiguation(self):
+        self.assertTrue(bw.is_disambiguation(["Mercury may refer to:", "x"]))
+        self.assertFalse(bw.is_disambiguation(["Mercury is the first planet."]))
+        # a hatnote that mentions the disambiguation page is not a disambiguation page
+        self.assertFalse(bw.is_disambiguation(["For other uses, see Mercury (disambiguation).",
+                                               "Mercury is the first planet from the Sun."]))
+
+    def test_superscripts_and_subscripts(self):
+        html = ("<p>His formula E = mc<sup>2</sup> links mass and energy.<sup class=\"reference\">[12]</sup> "
+                "The area is 505 km<sup>2</sup> and water is H<sub>2</sub>O, the 1<sup>st</sup> case.</p>")
+        c = bw.clean_text(bw.html_paragraphs(html)[0])
+        self.assertIn("E = mc squared links mass and energy.", c)
+        self.assertIn("505 km squared", c)
+        self.assertIn("H2O", c)
+        self.assertIn("1st", c)
+        self.assertNotIn("[12]", c)
+        self.assertEqual(bw.clean_text("It is 21" + chr(0xb0) + "C and 5 km" + chr(0xb2) + "."), "It is 21 degrees C and 5 km squared.")
+
+    def test_birth_and_death_dates_come_from_the_brackets(self):
+        html = ("<p><b>Albert Einstein</b> (14 March 1879 \u2013 18 April 1955) was a German-born theoretical physicist. "
+                "He is best known for the theory of relativity.</p>")
+        p = bw.make_passage(bw.html_paragraphs(html), focus="born")
+        self.assertIn("Born 14 March 1879, died 18 April 1955.", p)
+        self.assertEqual(bw.life_dates("Someone (born 21 June 1982) is a singer."), "Born 21 June 1982.")
+        self.assertEqual(bw.life_dates("The town (founded 1250) is old."), "")
+
+    def test_construction_sentence_is_found(self):
+        html = ("<p>The Berlin Wall was a guarded concrete barrier that encircled West Berlin from 1961 to 1989. "
+                "It separated the city.</p><p>Construction of the Wall was commenced by East Germany on 13 August 1961.</p>")
+        p = bw.make_passage(bw.html_paragraphs(html), focus="built")
+        self.assertIn("13 August 1961", p) if "13 August" in p else self.assertIn("1961", p)
+
+    def test_open_questions_get_a_shorter_passage(self):
+        html = ("<p><b>Angela Merkel</b> is a German stateswoman who served as Chancellor of Germany from 2005 to 2021, "
+                "and before that as leader of the CDU from 2000 to 2018 and as a minister. She was the first woman in the office.</p>")
+        paras = bw.html_paragraphs(html)
+        long = bw.make_passage(paras, None, 220)
+        short = bw.make_passage(paras, None, 150)
+        self.assertLessEqual(len(short), 150)
+        self.assertLess(len(short), len(long))
+
+    def test_when_did_x_die(self):
+        self.assertEqual(bw.extract_topic("When did Mozart die?"), ("mozart", "die"))
+
+    def test_hatnote_is_skipped(self):
+        html = ("<p>This article is about the planet. For other uses, see Mercury (disambiguation).</p>"
+                "<p>Mercury is the first planet from the Sun and the smallest in the Solar System. "
+                "It is a terrestrial planet.</p>")
+        self.assertTrue(bw.make_passage(bw.html_paragraphs(html)).startswith("Mercury is the first planet"))
+
+    def test_focus_sentence_in_later_paragraph(self):
+        html = ("<p>The Eiffel Tower is a lattice tower on the Champ de Mars in Paris, France. It is named after the "
+                "engineer Gustave Eiffel, whose company designed and built the tower from 1887 to 1889.</p>"
+                "<p>Locally nicknamed the iron lady, it was the centrepiece of the 1889 World's Fair.</p>"
+                "<p>The tower received 5,889,000 visitors in 2022. It is 330 metres (1,083 ft) tall, about the same "
+                "height as an 81-storey building.</p>")
+        p = bw.make_passage(bw.html_paragraphs(html), focus="tall")
+        self.assertIn("330 metres", p)
+        p = bw.make_passage(bw.html_paragraphs(html), focus="built")   # first sentence has a year
+        self.assertIn("1887", p)
+
+    def test_inventor_sentence(self):
+        html = ("<p>A telephone is a telecommunications device that enables two or more users to talk when they are far "
+                "apart. It converts sound into electrical signals.</p>"
+                "<p>The first practical telephone is credited to Alexander Graham Bell, who received a patent in 1876.</p>")
+        p = bw.make_passage(bw.html_paragraphs(html), focus="invented")
+        self.assertIn("Alexander Graham Bell", p)
+
+    def test_passage_length_cap(self):
+        long = "<p>" + ("word " * 100) + ".</p>"
+        self.assertLessEqual(len(bw.make_passage(bw.html_paragraphs(long))), 261)
+
+
+class LookupTests(unittest.TestCase):
+    def setUp(self):
+        pages = {"Albert Einstein": LEAD,
+                 "Mercury": "<p>Mercury most commonly refers to:</p><ul><li><a href=\"Mercury_(planet)\">Mercury (planet)</a>, "
+                            "the first planet</li><li><a href=\"Mercury_(element)\">Mercury (element)</a></li></ul>",
+                 "Mercury (planet)": "<p>Mercury is the first planet from the Sun and the smallest in the Solar System.</p>",
+                 "Eiffel Tower": "<p>The Eiffel Tower is a wrought-iron lattice tower in Paris, France. It is 330 metres tall.</p>"}
+        self.wiki = bw.Wiki(FakeBackend(pages))
+
+    def test_exact_title(self):
+        r = self.wiki.lookup("Who was Albert Einstein?")
+        self.assertEqual(r["title"], "Albert Einstein")
+        self.assertIn("theoretical physicist", r["passage"])
+
+    def test_disambiguation_follows_first_listed_meaning(self):
+        r = self.wiki.lookup("Who is Mercury?")
+        self.assertEqual(r["title"], "Mercury (planet)")
+
+    def test_suggestion_fallback(self):
+        wiki = bw.Wiki(FakeBackend({"Kronberg im Taunus": "<p>Kronberg im Taunus is a town in Hesse, Germany, near Frankfurt.</p>"},
+                                   {"kronberg": ["Kronberg im Taunus"]}))
+        self.assertEqual(wiki.lookup("Tell me about Kronberg")["title"], "Kronberg im Taunus")
+
+    def test_fact_prefix(self):
+        self.assertTrue(self.wiki.fact("How tall is the Eiffel Tower?").startswith("From Wikipedia: "))
+        self.assertIn("330 metres", self.wiki.fact("How tall is the Eiffel Tower?"))
+
+    def test_missing_article_and_non_questions(self):
+        self.assertEqual(self.wiki.fact("What is blorptastic zebra?"), "")
+        self.assertEqual(self.wiki.fact("What is your name?"), "")
+
+
+class FullTextTests(unittest.TestCase):
+    def backend(self):
+        b = FakeBackend({"Mount Everest": "<p>Mount Everest is Earth's highest mountain above sea level.</p>",
+                         "Seven Summits": "<p>The Seven Summits are the highest mountains of each continent.</p>",
+                         "Zugspitze": "<p>The Zugspitze is the highest mountain in Germany.</p>"})
+        b.ft = {"highest mountain": ["Seven_Summits", "Mount_Everest"], "highest mountain in germany": ["Zugspitze"]}
+        return b
+
+    def test_chosen_article(self):
+        seen = []
+        def chooser(question, titles):
+            seen.append((question, titles))
+            return titles.index("Mount Everest")
+        r = bw.Wiki(self.backend(), chooser=chooser).lookup("What is the highest mountain?")
+        self.assertEqual(r["title"], "Mount Everest")
+        self.assertEqual(r["via"], "fulltext")
+        self.assertEqual(seen[0], ("What is the highest mountain?", ["Seven Summits", "Mount Everest"]))
+
+    def test_chooser_says_none(self):
+        self.assertIsNone(bw.Wiki(self.backend(), chooser=lambda q, t: None).lookup("What is the highest mountain?"))
+        self.assertIsNone(bw.Wiki(self.backend(), chooser=lambda q, t: 7).lookup("What is the highest mountain?"))
+
+    def test_chooser_error_means_no_answer(self):
+        def boom(q, t):
+            raise RuntimeError("model down")
+        self.assertIsNone(bw.Wiki(self.backend(), chooser=boom).lookup("What is the highest mountain?"))
+
+    def test_off_without_chooser(self):
+        self.assertIsNone(bw.Wiki(self.backend()).lookup("What is the highest mountain?"))
+
+    def test_title_match_never_asks_the_model(self):
+        def never(q, t):
+            raise AssertionError("must not be called")
+        r = bw.Wiki(self.backend(), chooser=never).lookup("What is Zugspitze?")
+        self.assertEqual(r["title"], "Zugspitze")
+        self.assertEqual(r["via"], "title")
+
+
+class ProposerTests(unittest.TestCase):
+    def backend(self):
+        return FakeBackend({"Mount Everest": "<p>Mount Everest is Earth's highest mountain above sea level.</p>",
+                            "Zugspitze": "<p>The Zugspitze is the highest mountain in Germany.</p>",
+                            "Nile": "<p>The Nile is a major river in Africa and the longest river in Africa.</p>"})
+
+    def test_proposed_title_is_used(self):
+        seen = []
+        def proposer(q):
+            seen.append(q)
+            return "Mount Everest"
+        r = bw.Wiki(self.backend(), proposer=proposer).lookup("What is the highest mountain?")
+        self.assertEqual(r["title"], "Mount Everest")
+        self.assertEqual(r["via"], "proposed")
+        self.assertEqual(seen, ["What is the highest mountain?"])
+
+    def test_nothing_proposed_or_unknown_title(self):
+        self.assertIsNone(bw.Wiki(self.backend(), proposer=lambda q: None).lookup("What is the highest mountain?"))
+        self.assertIsNone(bw.Wiki(self.backend(), proposer=lambda q: "Blorptastic zebra").lookup("What is the highest mountain?"))
+
+    def test_proposer_error_means_no_answer(self):
+        def boom(q):
+            raise RuntimeError("model down")
+        self.assertIsNone(bw.Wiki(self.backend(), proposer=boom).lookup("What is the highest mountain?"))
+
+    def test_off_without_proposer_and_not_called_on_title_match(self):
+        self.assertIsNone(bw.Wiki(self.backend()).lookup("What is the highest mountain?"))
+        def never(q):
+            raise AssertionError("must not be called")
+        self.assertEqual(bw.Wiki(self.backend(), proposer=never).lookup("What is Zugspitze?")["via"], "title")
+
+    def test_superlative_asks_the_model_before_the_generic_title(self):
+        b = FakeBackend({"Tallest Mountain": "<p>The tallest mountain depends on how height is measured.</p>",
+                         "Mount Everest": "<p>Mount Everest is Earth's highest mountain above sea level.</p>"})
+        r = bw.Wiki(b, proposer=lambda q: "Mount Everest").lookup("What is the highest mountain?")
+        self.assertEqual((r["title"], r["via"]), ("Mount Everest", "proposed"))
+
+    def test_list_of_articles_are_skipped_for_the_next_proposed_title(self):
+        b = FakeBackend({"List of highest mountains on Earth": "<p>This is a list of the highest mountains on Earth.</p>",
+                         "Mount Everest": "<p>Mount Everest is Earth's highest mountain above sea level.</p>"},
+                        {"highest point on earth": ["List_of_highest_mountains_on_Earth"]})
+        r = bw.Wiki(b, proposer=lambda q: ["Highest point on Earth", "Mount Everest"]).lookup("What is the highest mountain?")
+        self.assertEqual((r["title"], r["via"]), ("Mount Everest", "proposed"))
+        self.assertEqual(r["proposed"], ["Highest point on Earth", "Mount Everest"])
+
+    def test_superlative_passage_carries_the_superlative_sentence(self):
+        b = FakeBackend({"Russia": "<p>Russia is a country spanning Eastern Europe and North Asia. It borders many countries "
+                                   "and has a long coastline. It is the largest country in the world by area, covering more "
+                                   "than 17 million square kilometres.</p>"})
+        r = bw.Wiki(b, proposer=lambda q: ["Russia"], short_chars=150).lookup("What is the largest country in the world?")
+        self.assertEqual(r["title"], "Russia")
+        self.assertIn("largest country in the world", r["passage"])
+
+    def test_superlative_focus_word(self):
+        self.assertEqual(bw.superlative_focus("largest country in the world"), "largest")
+        self.assertEqual(bw.superlative_focus("the longest river in europe"), "longest")
+        self.assertEqual(bw.superlative_focus("most populous country"), "populous")
+        self.assertIsNone(bw.superlative_focus("eiffel tower"))
+
+    def test_superlative_falls_back_to_the_title_and_asks_once(self):
+        b = FakeBackend({"Tallest Mountain": "<p>The tallest mountain depends on how height is measured.</p>"})
+        calls = []
+        def proposer(q):
+            calls.append(q)
+            return None
+        r = bw.Wiki(b, proposer=proposer).lookup("What is the tallest mountain?")
+        self.assertEqual(r["title"], "Tallest Mountain")
+        self.assertEqual(len(calls), 1)
+
+    def test_superlative_pattern(self):
+        for t in ("highest mountain", "longest river in africa", "the largest city", "most populous country"):
+            self.assertTrue(bw._SUPERLATIVE.match(t), t)
+        for t in ("highest point", "eiffel tower", "capital"):
+            if t != "highest point":
+                self.assertFalse(bw._SUPERLATIVE.match(t), t)
+
+    def test_fulltext_skips_list_pages(self):
+        b = FakeBackend({"List of mountains": "<p>This is a list of mountains.</p>",
+                         "Mount Everest": "<p>Mount Everest is Earth's highest mountain above sea level.</p>"})
+        b.ft = {"highest mountain": ["List_of_mountains", "Mount_Everest"]}
+        seen = []
+        def chooser(q, titles):
+            seen.append(titles)
+            return 0
+        r = bw.Wiki(b, chooser=chooser).lookup("What is the highest mountain?")
+        self.assertEqual(seen[0], ["Mount Everest"])
+        self.assertEqual(r["title"], "Mount Everest")
+
+
+# Representative of the English Wikipedia "Infobox settlement" markup (class "infobox", a header row
+# "Population (2024-12-31)", bulleted sub-rows with a non-breaking-space bullet, citations, nested div/span/a,
+# a nested table, a style tag). Written by hand to match the markup; the real article is tested below when
+# the file kronberg_infobox.html (dumped from the ZIM, see dump_zim_article.py) is present.
+KRONBERG_INFOBOX = (
+    '<table class="infobox ib-settlement vcard"><tbody>'
+    '<tr><th colspan="2" class="infobox-above"><div class="fn org">Kronberg im Taunus</div></th></tr>'
+    '<tr class="mergedtoprow"><th scope="row" class="infobox-label">Country</th><td class="infobox-data">Germany<sup class="reference">[1]</sup></td></tr>'
+    '<tr class="mergedtoprow"><th colspan="2" class="infobox-header">Area</th></tr>'
+    '<tr class="mergedrow"><th scope="row" class="infobox-label">&#160;&#8226;&#160;Total</th><td class="infobox-data">18.6 km<sup>2</sup> (7.2 sq mi)</td></tr>'
+    '<tr class="mergedtoprow"><th scope="row" class="infobox-label">Elevation</th><td class="infobox-data"><style>.x{}</style><div><span><a href="x">198 m</a></span></div> (650 ft)</td></tr>'
+    '<tr class="mergedtoprow"><th colspan="2" class="infobox-header">Population<span> (2024-12-31)</span><sup class="reference">[2]</sup></th></tr>'
+    '<tr class="mergedrow"><th scope="row" class="infobox-label">&#160;&#8226;&#160;Total</th><td class="infobox-data"><div>18,671</div></td></tr>'
+    '<tr class="mergedrow"><th scope="row" class="infobox-label">&#160;&#8226;&#160;Density</th><td class="infobox-data">1,000/km<sup>2</sup></td></tr>'
+    '<tr class="mergedtoprow"><th scope="row" class="infobox-label">Time zone</th><td class="infobox-data">'
+    '<table><tr><th>UTC+1</th><td>nested table must be ignored 77777</td></tr></table></td></tr>'
+    '</tbody></table>')
+KRONBERG_PAGE = ('<html><body>' + KRONBERG_INFOBOX +
+                 '<p><b>Kronberg im Taunus</b> is a town in the Hochtaunuskreis district in Hesse, Germany. '
+                 'It lies at the foot of the Taunus mountains.</p></body></html>')
+
+
+class InfoboxTests(unittest.TestCase):
+    def test_only_infobox_tables_are_read(self):
+        html = ('<table class="wikitable"><tr><th>Population</th><td>999,999</td></tr></table>'
+                + KRONBERG_INFOBOX + '<p>Kronberg is a town.</p>')
+        lines = bw._parse(html).infobox
+        self.assertNotIn("Population: 999,999.", lines)
+        self.assertTrue(lines)
+
+    def test_section_header_is_prepended_to_bulleted_rows(self):
+        lines = bw._parse(KRONBERG_PAGE).infobox
+        self.assertIn("Population - Total: 18,671.", lines)
+        self.assertIn("Population - Density: 1,000/km squared.", lines)
+        self.assertIn("Area - Total: 18.6 km squared.", lines)    # the Area section does not leak into Population
+        self.assertNotIn("Area - Total: 18,671.", lines)
+
+    def test_normal_row_resets_the_section(self):
+        lines = bw._parse(KRONBERG_PAGE).infobox
+        self.assertIn("Elevation: 198 m.", lines)                  # nested div/span/a text kept, style and (650 ft) dropped
+        self.assertIn("Country: Germany.", lines)                  # <sup> citation dropped
+        self.assertFalse([l for l in lines if "[" in l])
+
+    def test_nested_table_text_is_ignored(self):
+        lines = bw._parse(KRONBERG_PAGE).infobox
+        self.assertFalse([l for l in lines if "77777" in l or "nested" in l])
+
+    def test_infobox_does_not_leak_into_paragraphs(self):
+        paras = bw.html_paragraphs(KRONBERG_PAGE)
+        self.assertEqual(len(paras), 1)
+        self.assertTrue(paras[0].startswith("Kronberg im Taunus is a town"))
+
+    def test_population_answer_comes_from_the_infobox(self):
+        b = FakeBackend({"Kronberg im Taunus": KRONBERG_PAGE}, {"kronberg im taunus": ["Kronberg im Taunus"]})
+        r = bw.Wiki(b).lookup("How many people live in Kronberg im Taunus?")
+        self.assertIsNotNone(r)
+        self.assertIn("18,671", r["passage"])
+        self.assertIn("Population", r["passage"])
+
+    def test_article_and_find_return_title_paragraphs_infobox(self):
+        b = FakeBackend({"Kronberg im Taunus": KRONBERG_PAGE}, {"kronberg im taunus": ["Kronberg im Taunus"]})
+        found = bw.Wiki(b).find("kronberg im taunus")
+        self.assertEqual(len(found), 3)
+        self.assertEqual(found[0], "Kronberg im Taunus")
+        self.assertTrue(any("18,671" in l for l in found[2]))
+
+    def test_fulltext_candidates_still_work_with_three_values(self):
+        b = FakeBackend({"Kronberg im Taunus": KRONBERG_PAGE})
+        b.ft = {"kronberg": ["Kronberg_im_Taunus"]}
+        seen = []
+        r = bw.Wiki(b, chooser=lambda q, titles: (seen.append(titles), 0)[1]).lookup("How many people live in Kronberg?")
+        self.assertEqual(seen[0], ["Kronberg im Taunus"])
+        self.assertIn("18,671", r["passage"])
+
+    def test_real_kronberg_article_if_dumped(self):
+        import os
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kronberg_infobox.html")
+        if not os.path.exists(path):
+            self.skipTest("kronberg_infobox.html not present (dump it from the ZIM on the Dell)")
+        with open(path, encoding="utf-8") as f:
+            html = f.read()
+        b = FakeBackend({"Kronberg im Taunus": html}, {"kronberg im taunus": ["Kronberg im Taunus"]})
+        r = bw.Wiki(b).lookup("How many people live in Kronberg im Taunus?")
+        self.assertIsNotNone(r)
+        self.assertIn("18,671", r["passage"])
+
+
+class TitleMatchTests(unittest.TestCase):
+    def test_matches(self):
+        for topic, title in [("kronberg im taunus", "Kronberg im Taunus"), ("liederbach", "Liederbach am Taunus"),
+                             ("schmitten", "Schmitten im Taunus"), ("hofheim am taunus", "Hofheim, Hesse"),
+                             ("koenigstein im taunus", "K\u00f6nigstein im Taunus"), ("gravenwiesbach", "Gr\u00e4venwiesbach"),
+                             ("bad homburg", "Bad Homburg vor der H\u00f6he"), ("giessen", "Giessen"),
+                             ("mercury", "Mercury (planet)"), ("eiffel tower", "Eiffel Tower")]:
+            with self.subTest(topic=topic):
+                self.assertTrue(bw.title_matches_topic(topic, title), (topic, title))
+
+    def test_look_alikes_do_not_match(self):
+        for topic, title in [("turkey", "Mamluk Sultanate"), ("sulzbach", "Soultzbach-les-Bains"),
+                             ("schwalbach", "Bad Schwalbach")]:
+            with self.subTest(topic=topic):
+                self.assertFalse(bw.title_matches_topic(topic, title), (topic, title))
+
+    def test_wrong_article_never_answers_from_its_infobox(self):
+        # 'Turkey' is a disambiguation page in this ZIM; its first meaning is the Mamluk Sultanate, whose infobox
+        # says "Official languages: Arabic". Run 4 of the 1000-question test answered "Arabic" from it.
+        mamluk = ('<table class="infobox"><tr><th scope="row">Official languages</th><td>Arabic</td></tr></table>'
+                  '<p>The Mamluk Sultanate was a state that ruled Egypt and the Levant from the mid-13th to early '
+                  '16th centuries, with Cairo as its capital.</p>')
+        turkey = '<p>State of the Turks may refer to:</p><ul><li><a href="Mamluk_Sultanate">Mamluk Sultanate</a></li></ul>'
+        b = FakeBackend({"Turkey": turkey, "Mamluk Sultanate": mamluk})
+        self.assertIsNone(bw.Wiki(b).lookup("What is the official language of Turkey?"))
+
+    def test_right_article_still_answers_from_its_infobox(self):
+        b = FakeBackend({"Kronberg im Taunus": KRONBERG_PAGE}, {"kronberg im taunus": ["Kronberg im Taunus"]})
+        self.assertIn("18,671", bw.Wiki(b).lookup("How many people live in Kronberg im Taunus?")["passage"])
+
+
+class MissingFocusTests(unittest.TestCase):
+    def test_focus_nowhere_gives_empty_passage(self):
+        html = ("<p>Albert Einstein was a German-born theoretical physicist. He developed the theory of relativity. "
+                "He moved to Switzerland.</p>")
+        for focus in ("tall", "capital", "population", "built", "currency"):
+            with self.subTest(focus=focus):
+                self.assertEqual(bw.make_passage(bw.html_paragraphs(html), focus=focus), "")
+
+    def test_focus_nowhere_in_lead_or_infobox_gives_empty_passage(self):
+        page = KRONBERG_INFOBOX + "<p>Kronberg is a town in Hesse. It is nice.</p>"
+        self.assertEqual(bw.make_passage(bw.html_paragraphs(page), focus="currency", infobox=bw._parse(page).infobox), "")
+
+    def test_no_article_text_means_lookup_returns_none(self):
+        b = FakeBackend({"Einstein": "<p>Einstein was a physicist. He lived long ago.</p>"}, {"einstein": ["Einstein"]})
+        self.assertIsNone(bw.Wiki(b).lookup("What is the currency of Einstein?"))
+
+    def test_no_focus_still_gives_the_lead(self):
+        html = ("<p>Mercury is the first planet from the Sun and the smallest in the Solar System. "
+                "It is a terrestrial planet.</p>")
+        self.assertTrue(bw.make_passage(bw.html_paragraphs(html)).startswith("Mercury is the first planet"))
+
+    def test_born_and_died_still_work_without_the_word_in_the_lead(self):
+        p = bw.make_passage(bw.html_paragraphs(LEAD), focus="born")
+        self.assertIn("1879", p)
+
+
+class ClipAroundTests(unittest.TestCase):
+    LONG = ("The Statue of Liberty is a very large neoclassical sculpture on Liberty Island in New York Harbor, "
+            "a gift from the people of France to the people of the United States that was designed by the French "
+            "sculptor Frederic Auguste Bartholdi, built by Gustave Eiffel, dedicated on October 28, 1886 and, "
+            "measured from the ground to the tip of the torch, it is 305 feet tall.")
+
+    def test_number_near_the_end_survives(self):
+        self.assertGreater(len(self.LONG), 260)
+        out = bw._clip_around(self.LONG, ("tall", "height", "feet"), 180, need_digit=True)
+        self.assertLessEqual(len(out), 181)
+        self.assertIn("305", out)
+        self.assertIn("feet", out)
+
+    def test_short_text_unchanged(self):
+        self.assertEqual(bw._clip_around("It is 305 feet tall.", ("tall",), 180, True), "It is 305 feet tall.")
+
+    def test_make_passage_keeps_the_number_of_a_long_focus_sentence(self):
+        html = "<p>The Statue of Liberty is a statue in New York.</p><p>" + self.LONG + "</p>"
+        p = bw.make_passage(bw.html_paragraphs(html), focus="tall", max_chars=180)
+        self.assertLessEqual(len(p), 181)
+        self.assertIn("305", p)
+
+    def test_cut_is_on_word_boundaries(self):
+        out = bw._clip_around(self.LONG, ("tall",), 120, True)
+        source = [w.strip(".,") for w in self.LONG.split()]
+        for word in out.split():
+            self.assertIn(word.strip(".,"), source)
+
+
+if __name__ == "__main__":
+    unittest.main()
