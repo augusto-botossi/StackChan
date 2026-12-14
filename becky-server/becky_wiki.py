@@ -105,12 +105,19 @@ def extract_topic(question):
 # ----------------------------------------------------------------------------
 class _LeadParser(HTMLParser):
     """Collects the text of paragraphs, ignoring citations, tables, scripts and styles.
-    Superscripts that are not citations (mc2, km2, 1st) stay as ^text; subscripts (H2O) stay as plain text."""
+    Superscripts that are not citations (mc2, km2, 1st) stay as ^text; subscripts (H2O) stay as plain text.
+    Headings are tracked: para_sections[i] is the section of paragraphs[i] ("" = the lead, before the first <h2>;
+    "History" or "History / Light bulb" for an <h3> inside it; <h4> and deeper stay with their <h3>)."""
     _SKIP = {"style", "script", "table", "figure", "figcaption", "math"}
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.paragraphs = []
+        self.para_sections = []    # parallel to paragraphs: "" = lead, else "H2" or "H2 / H3"
+        self._heading = None       # "h2"/"h3" while reading a heading's text
+        self._h_buf = []
+        self._h2 = ""
+        self._h3 = ""
         self.links = []            # first link of every list item (for disambiguation pages)
         self._skip = 0
         self._in_p = False
@@ -199,9 +206,24 @@ class _LeadParser(HTMLParser):
             if 2 <= len(label) <= 60 and 1 <= len(value) <= 100:
                 self.infobox.append("%s: %s." % (label, value))
 
+    @property
+    def lead_count(self):
+        """Number of paragraphs before the first <h2> (Wikipedia's lead)."""
+        n = 0
+        for sec in self.para_sections:
+            if sec:
+                break
+            n += 1
+        return n
+
+    def _section_name(self):
+        return self._h2 + (" / " + self._h3 if self._h2 and self._h3 else "")
+
     def handle_starttag(self, tag, attrs):
         self._ib_start(tag, attrs)
-        if tag in self._SKIP:
+        if tag in ("h2", "h3") and not self._skip and not self._in_p:
+            self._heading, self._h_buf = tag, []
+        elif tag in self._SKIP:
             self._skip += 1
         elif tag == "sup" and not self._skip:
             self._sup += 1
@@ -228,11 +250,19 @@ class _LeadParser(HTMLParser):
                 text = "".join(self._sup_buf).strip()
                 if text and not re.fullmatch(r"\[.*\]", text) and self._in_p and not self._skip:
                     self._buf.append("^" + text)
+        elif tag == self._heading:
+            name = clean_text("".join(self._h_buf)).strip()
+            if tag == "h2":
+                self._h2, self._h3 = name or "(untitled)", ""
+            else:
+                self._h3 = name
+            self._heading = None
         elif tag == "p" and self._in_p:
             self._in_p = False
             text = "".join(self._buf).strip()
             if text:
                 self.paragraphs.append(text)
+                self.para_sections.append(self._section_name())
         elif tag == "li":
             self._li = False
 
@@ -240,6 +270,9 @@ class _LeadParser(HTMLParser):
         if self._cell is not None and self._ib is not None and self._tdepth == self._ib and not self._cell_hide:
             (self._cell_sup_buf if self._cell_sup else self._cell_buf).append(data)
         if self._skip:
+            return
+        if self._heading:
+            self._h_buf.append(data)
             return
         if self._sup:
             self._sup_buf.append(data)
@@ -259,6 +292,19 @@ def _parse(html_text):
 
 def html_paragraphs(html_text):
     return _parse(html_text).paragraphs
+
+
+def html_sections(html_text):
+    """[(section, [paragraphs])] in page order; the first entry is ("", lead paragraphs) when the page has a lead.
+    Section names as in _LeadParser.para_sections ("History", "History / Light bulb")."""
+    p = _parse(html_text)
+    out = []
+    for par, sec in zip(p.paragraphs, p.para_sections):
+        if out and out[-1][0] == sec:
+            out[-1][1].append(par)
+        else:
+            out.append((sec, [par]))
+    return out
 
 
 def html_links(html_text):
@@ -473,11 +519,27 @@ def title_matches_topic(topic, title):
     return t == p or t.startswith(p + " ") or p.startswith(t + " ")
 
 
-def make_passage(paragraphs, focus=None, max_chars=260, max_sentences=2, infobox=None, slack=None, title=None):
+def _section_match(section, focus, words):
+    """Does a section name ('Demographics / Language', 'Electric light') fit the focus? A focus word, or a word of
+    four letters or more of the focus phrase ('light bulb' -> 'light', 'bulb'), occurs in the name."""
+    low = (section or "").lower()
+    if not low:
+        return False
+    keys = set(w.strip() for w in words if len(w.strip()) >= 4)
+    keys |= {w for w in re.findall(r"[a-z]+", (focus or "").lower()) if len(w) >= 4}
+    return any(k in low for k in keys)
+
+
+def make_passage(paragraphs, focus=None, max_chars=260, max_sentences=2, infobox=None, slack=None, title=None,
+                 sections=None, also=None):
     """First sentence of the lead; then the next sentence, or - if a focus word such as 'tall' or
     'capital' is given - the first later sentence of the lead (or a line of the infobox) that carries the
     answer (for numbers it must contain a digit). A focus that is nowhere gives '' (nothing is better than
-    a passage that does not answer; the caller then falls back)."""
+    a passage that does not answer; the caller then falls back).
+    sections (parallel to paragraphs, "" = lead; from _LeadParser.para_sections) changes where the focus is looked
+    for: the real lead, then the infobox, then sections whose name fits the focus ('Language', 'Electric light'),
+    then the old window of the first 8 paragraphs. Without sections the old order stays (first 8 paragraphs, then
+    the infobox). also: words of which one must ALSO be in the sentence ('light bulb' + 'patented'/'devised')."""
     paras = lead_paragraphs(paragraphs)
     if not paras:
         return ""
@@ -500,15 +562,46 @@ def make_passage(paragraphs, focus=None, max_chars=260, max_sentences=2, infobox
             need_digit = True
         def hit(sent):
             low = sent.lower()
-            return any(w in low for w in words) and (not need_digit or re.search(r"\d", sent))
-        if not hit(sents[0]):
+            return (any(w in low for w in words) and (not need_digit or re.search(r"\d", sent))
+                    and (not also or any(a in low for a in also)))
+        use_sections = bool(sections) and len(sections) == len(paragraphs)
+        if hit(sents[0]):
+            focus_sentence = sents[0]
+        elif not use_sections:
             for sent in split_sentences(" ".join(paras[:8])):
                 if sent != sents[0] and hit(sent):
                     focus_sentence = sent
                     chosen.append(sent)
                     break
         else:
-            focus_sentence = sents[0]
+            n_lead = 0
+            for sec in sections:
+                if sec:
+                    break
+                n_lead += 1
+            if title:
+                fixed = [name_subject(clean_text(paragraphs[0]), title)] + list(paragraphs[1:])
+            else:
+                fixed = list(paragraphs)
+            stages = [lead_paragraphs(fixed[:n_lead], n_lead or 1)]
+            stages.append(None)                                   # the infobox
+            stages.append(lead_paragraphs([par for par, sec in zip(fixed, sections)
+                                           if sec and _section_match(sec, focus, words)], 10 ** 6))
+            stages.append(paras[:8])                              # the old window, last
+            for stage in stages:
+                if stage is None:
+                    for line in (infobox or [])[:40]:
+                        if hit(line):
+                            focus_sentence = line
+                            break
+                else:
+                    for sent in split_sentences(" ".join(stage)):
+                        if sent != sents[0] and hit(sent):
+                            focus_sentence = sent
+                            break
+                if focus_sentence:
+                    chosen.append(focus_sentence)
+                    break
     if focus and focus.lower().strip() in ("born", "died", "die"):
         for raw in paragraphs[:3]:
             life = life_dates(raw)
@@ -680,6 +773,14 @@ def model_answer_confirmed(question, answer, art):
 
 
 
+# The confirming passage for 'who invented/discovered X' must say so: the topic AND one of these words.
+_CLAIM_WORDS = {
+    "invented": ("invented", "inventor of", "invention of", "devised", "devising", "patented", "developed", "built the first",
+                 "created"),
+    "discovered": ("discovered", "discovery of", "discoverer", "first to", "isolated", "identified"),
+}
+
+
 def answers_agree(answer, model_answer):
     """--wiki-cross-check: does Becky's answer already contain the model's own answer (at least half of its words)?
     'The official language is French.' / 'French' -> True; 'Petrov developed the first arc ...' / 'Thomas Edison' -> False.
@@ -725,7 +826,7 @@ class Wiki:
         return out
 
     def _article(self, got, tried):
-        """(title, paragraphs, infobox lines) when this page is a real article, else None."""
+        """(title, paragraphs, infobox lines, sections) when this page is a real article, else None."""
         if not got or got[0] in tried:
             return None
         tried.add(got[0])
@@ -733,7 +834,7 @@ class Wiki:
         paras = parsed.paragraphs
         if not paras or is_disambiguation(paras):
             return None
-        return got[0], paras, parsed.infobox
+        return got[0], paras, parsed.infobox, parsed.para_sections
 
     def _find_fulltext(self, topic, question, tried, info):
         cands = []
@@ -847,8 +948,9 @@ class Wiki:
         limit = self.max_chars
         if not focus and self.short_chars:
             limit = min(limit, self.short_chars)
+        sections = found[3] if len(found) > 3 else None
         passage = name_subject(make_passage(paras, focus, limit, self.max_sentences, infobox=infobox, slack=self.slack,
-                                            title=title), title)
+                                            title=title, sections=sections), title)
         if not passage:
             return None
         return {"topic": topic, "title": title, "passage": passage, "ms": 0,
@@ -885,7 +987,15 @@ class Wiki:
         if ex is False:
             ex = extract_topic(question)
         topic = ex[0] if ex else None
-        passage = make_passage(art[1], topic, self.max_chars, self.max_sentences, slack=self.slack, title=art[0]) if topic else ""
+        sections = art[3] if len(art) > 3 else None
+        claim = _CLAIM_WORDS.get((ex[1] or "").lower().strip()) if ex and len(ex) > 1 else None
+        passage = ""
+        if topic and claim:     # 'light bulb' AND 'patented'/'devising': not '...light bulb to the modern grid took decades'
+            passage = make_passage(art[1], topic, self.max_chars, self.max_sentences, slack=self.slack, title=art[0],
+                                   infobox=art[2], sections=sections, also=claim)
+        if topic and not passage:
+            passage = make_passage(art[1], topic, self.max_chars, self.max_sentences, slack=self.slack, title=art[0],
+                                   sections=sections)
         if not passage:
             passage = make_passage(art[1], None, self.max_chars, self.max_sentences, slack=self.slack, title=art[0])
         passage = name_subject(passage, art[0])
