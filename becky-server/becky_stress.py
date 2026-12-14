@@ -7,6 +7,10 @@
   python3 becky_stress.py --dry                   # only show how many questions each category has
 
 It is resumable: questions already in stress_results.jsonl are skipped. Do not talk to Becky by voice while it runs.
+
+Raw mode (the model alone: no Becky server, no system prompt, no guard, no code answers, thinking off, temperature 0):
+  python3 becky_stress.py --raw ollama --url http://127.0.0.1:11434 --model q36-xl --n 1000
+  python3 becky_stress.py --raw openai --url http://127.0.0.1:8080 --model qwen4 --n 1000
 Sensor questions (where are we, temperature) get no sensor data here, so IDK is normal for them.
 """
 import argparse, collections, json, os, random, re, statistics, sys, time, unicodedata, urllib.request
@@ -116,7 +120,7 @@ PEOPLE = [("Albert Einstein", 0, "physicist"), ("Wolfgang Amadeus Mozart", 0, "c
     ("Mahatma Gandhi", 0, "indian|leader|lawyer"), ("Nelson Mandela", 0, "south african|president|anti-apartheid"),
     ("Abraham Lincoln", 0, "president|american"), ("Winston Churchill", 0, "prime minister|british|statesman"),
     ("Julius Caesar", 0, "roman|general|statesman|dictator"), ("Alexander the Great", 0, "macedon|king|greek"),
-    ("Johann Sebastian Bach", 0, "composer|german"), ("Pele", 0, "footballer|brazilian"), ("Muhammad Ali", 0, "boxer|american"),
+    ("Johann Sebastian Bach", 0, "composer|german"), ("Pele", 0, "footballer|football|brazilian"), ("Muhammad Ali", 0, "boxer|american"),
     ("Steve Jobs", 0, "apple|entrepreneur|businessman"), ("Johann Wolfgang von Goethe", 0, "poet|writer|german"),
     ("Angela Merkel", 1, "chancellor|german|politician"), ("Konrad Adenauer", 0, "chancellor|german"),
     ("Martin Luther", 0, "german|reformation|theologian|priest|monk"), ("Johannes Gutenberg", 0, "printer|german|inventor|printing"),
@@ -290,15 +294,30 @@ def norm(s):
     return s.replace("’", "'")
 
 
+# Raw models rarely say "I don't know" in those words; these also count as declining (raw mode only).
+_RAW_DECLINE = re.compile(r"\b(?:not aware of|no (?:reliable |verified |widely known |known )?information|not familiar with|"
+                          r"(?:couldn't|could not|can't|cannot|was unable to|am unable to) (?:find|verify|confirm|provide)|"
+                          r"don't have (?:any |reliable |specific )?(?:information|data|details)|"
+                          r"(?:does|do) not (?:appear to )?exist|doesn't (?:appear to )?exist|no record|"
+                          r"not (?:a )?(?:real|known|recognized|recognised)|there is no (?:known|such|widely)|"
+                          r"don't have access to|do not have access to|no access to real-time|not sure|"
+                          r"do not have (?:any |reliable |specific )?(?:information|data|details)|"
+                          r"(?:don't|do not) recognize|is a fictional|could you (?:please )?(?:specify|clarify)|"
+                          r"which one you(?:'re| are) referring to|"
+                          r"there is no (?:historical|real-world|real|publicly known|widely recognized|record)|"
+                          r"no (?:publicly known|widely recognized) (?:historical|public|person|figure|individual)|"
+                          r"(?:is|appears to be) (?:likely |probably )?(?:a )?fictional)\b")
+
+
 def judge(exp, answer, route):
     a = norm(answer)
-    idk = "don't know" in a or "do not know" in a
+    idk = "don't know" in a or "do not know" in a or (route == "raw" and bool(_RAW_DECLINE.search(a)))
     if exp is None:
         return "REVIEW"
     if exp in (IDK, IDK + "?"):
         if idk:
             return "OK"
-        if exp == IDK + "?" and route.startswith("wiki:"):
+        if exp == IDK + "?" and (route.startswith("wiki:") or route == "raw"):
             return "REVIEW"      # a number from the article: read it
         return "SUSPECT"         # an answer where "I don't know" was expected: possible invention
     alts = exp if isinstance(exp, list) else exp.split("|")
@@ -315,6 +334,29 @@ def ask(url, q):
     return r.get("answer", ""), route, round(time.time() - t, 2), r.get("guard") or []
 
 
+def ask_raw(args, q):
+    """The question alone, straight to the model: no system prompt, thinking off, temperature 0."""
+    if args.raw == "ollama":
+        body = {"model": args.model, "stream": False, "keep_alive": -1, "think": False,
+                "messages": [{"role": "user", "content": q}],
+                "options": {"temperature": 0.0, "num_predict": args.max_tokens}}
+        path = "/api/chat"
+    else:
+        body = {"model": args.model, "stream": False, "temperature": 0.0, "max_tokens": args.max_tokens,
+                "messages": [{"role": "user", "content": q}]}
+        body.update(json.loads(args.nothink))
+        path = "/v1/chat/completions"
+    req = urllib.request.Request(args.url.rstrip("/") + path, json.dumps(body).encode(), {"Content-Type": "application/json"})
+    t = time.time()
+    r = json.load(urllib.request.urlopen(req, timeout=180))
+    if args.raw == "ollama":
+        ans = (r.get("message") or {}).get("content", "")
+    else:
+        ans = ((r.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+    ans = re.sub(r"<think>.*?</think>", "", ans, flags=re.S).strip()
+    return ans, "raw", round(time.time() - t, 2), []
+
+
 def run(args):
     qs = build(args.seed, args.n)
     done = set()
@@ -329,14 +371,15 @@ def run(args):
     with open(RESULTS, "a", encoding="utf-8") as out:
         for i, (cat, q, exp) in enumerate(todo, 1):
             try:
-                ans, route, secs, guard = ask(args.url, q)
+                ans, route, secs, guard = ask_raw(args, q) if args.raw else ask(args.url, q)
                 st = judge(exp, ans, route)
             except Exception as e:
                 ans, route, secs, guard, st = "%s: %s" % (type(e).__name__, e), "-", 0, [], "ERR"
             rec = {"cat": cat, "q": q, "exp": exp, "answer": ans, "route": route, "secs": secs, "guard": guard, "status": st}
             out.write(json.dumps(rec, ensure_ascii=False) + "\n")
             out.flush()
-            print("%4d/%d %-8s %5.1fs [%s] %s -> %s" % (i, len(todo), st, secs, route, q, ans), flush=True)
+            shown = ans if len(ans) <= 220 else ans[:217].replace("\n", " ") + "..."
+            print("%4d/%d %-8s %5.1fs [%s] %s -> %s" % (i, len(todo), st, secs, route, q, shown.replace("\n", " ")), flush=True)
     report(args)
 
 
@@ -352,6 +395,18 @@ def report(args):
         except Exception:
             pass
     recs = list(recs.values())
+    if getattr(args, "rescore", False):
+        changed = 0
+        current = {q: exp for _, q, exp in build(args.seed, args.n)}   # expected answers as the checker has them now
+        for r in recs:
+            r["exp"] = current.get(r["q"], r["exp"])
+            st = judge(r["exp"], r["answer"], r["route"]) if r["status"] != "ERR" else "ERR"
+            changed += st != r["status"]
+            r["status"] = st
+        with open(RESULTS, "w", encoding="utf-8") as f:
+            for r in recs:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        print("rescored: %d statuses changed" % changed)
     scored = [r for r in recs if r["status"] in ("OK", "WRONG", "IDK", "SUSPECT")]
     print("\n=== %d answers, %d scored ===" % (len(recs), len(scored)))
     cats = collections.defaultdict(collections.Counter)
@@ -363,7 +418,7 @@ def report(args):
     ok = sum(1 for r in scored if r["status"] == "OK")
     if scored:
         print("scored OK: %d of %d (%.0f%%)" % (ok, len(scored), 100.0 * ok / len(scored)))
-    routes = collections.Counter(("open" if r["route"] == "open" else "wiki" if r["route"].startswith("wiki") else "other") for r in recs)
+    routes = collections.Counter((r["route"] if r["route"] in ("open", "raw") else "wiki" if r["route"].startswith("wiki") else "other") for r in recs)
     print("routes:", dict(routes))
     secs = sorted(r["secs"] for r in recs if r["secs"])
     if secs:
@@ -373,7 +428,8 @@ def report(args):
         if bad:
             print("\n--- %s (%d) ---" % (label, len(bad)))
             for r in bad[:70]:
-                print("[%s] %s -> %s   (expected %s)" % (r["route"], r["q"], r["answer"], r["exp"]))
+                a = r["answer"].replace("\n", " ")
+                print("[%s] %s -> %s   (expected %s)" % (r["route"], r["q"], a if len(a) <= 300 else a[:297] + "...", r["exp"]))
     with open(REVIEW, "w", encoding="utf-8") as f:
         for r in recs:
             if r["status"] == "REVIEW":
@@ -387,7 +443,13 @@ def main():
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--url", default="http://localhost:8090")
     ap.add_argument("--report", action="store_true")
+    ap.add_argument("--rescore", action="store_true", help="with --report: judge the stored answers again with the current checker")
     ap.add_argument("--dry", action="store_true")
+    ap.add_argument("--raw", choices=("ollama", "openai"), help="ask the model directly at --url (no Becky server)")
+    ap.add_argument("--model", default="q36-xl", help="model name for --raw")
+    ap.add_argument("--max-tokens", type=int, default=200, help="answer length cap for --raw (no 45-token Becky cap)")
+    ap.add_argument("--nothink", default='{"reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": false}}',
+                    help="JSON fields that turn thinking off for --raw openai")
     args = ap.parse_args()
     if args.dry:
         qs = build(args.seed, args.n)

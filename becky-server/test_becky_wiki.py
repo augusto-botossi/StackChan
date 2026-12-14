@@ -43,6 +43,19 @@ class TopicTests(unittest.TestCase):
         self.assertEqual(self.topic("Who invented the telephone?"), "telephone")
         self.assertEqual(self.topic("Hey Becky, can you tell me what is a volcano?"), "volcano")
 
+    def test_request_phrasings_without_what_is(self):
+        # seen live on 2026-12-10: "Can you tell me the capital of Brazil?." went to the model alone -> "I don't know"
+        self.assertEqual(bw.extract_topic("Can you tell me the capital of Brazil?."), ("brazil", "capital"))
+        self.assertEqual(bw.extract_topic("Can you tell me what the capital of Brazil is?"), ("brazil", "capital"))
+        self.assertEqual(bw.extract_topic("Tell me the capital of Brazil."), ("brazil", "capital"))
+        self.assertEqual(bw.extract_topic("Do you know the currency of Japan?"), ("japan", "currency"))
+        self.assertEqual(bw.extract_topic("Could you tell me the population of Kronberg?"), ("kronberg", "population"))
+        # still not knowledge questions
+        for q in ("Tell me the time.", "Can you tell me the temperature please?", "Tell me a joke.",
+                  "Can you tell me the capital?"):
+            self.assertIsNone(bw.extract_topic(q), q)
+        self.assertEqual(self.topic("Tell me about the Eiffel Tower."), "eiffel tower")
+
     def test_focus(self):
         self.assertEqual(bw.extract_topic("How tall is the Eiffel Tower?")[1], "tall")
         self.assertEqual(bw.extract_topic("What is the capital of Brazil?")[1], "capital")
@@ -80,6 +93,12 @@ class TextTests(unittest.TestCase):
         self.assertEqual(c, "Albert Einstein was a physicist. He liked music.")
         self.assertNotIn("éé", bw.clean_text("Tokyo (東京) is the capital."))
         self.assertEqual(bw.clean_text("Tokyo (東京) is the capital."), "Tokyo is the capital.")
+
+    def test_clean_keeps_accented_latin(self):
+        self.assertEqual(bw.clean_text("The currency is the Vietnamese đồng."), "The currency is the Vietnamese đong.")
+        self.assertEqual(bw.clean_text("Hà Nội is the capital."), "Hà Noi is the capital.")
+        self.assertEqual(bw.clean_text("São Paulo, Ceará, ação."), "São Paulo, Ceará, ação.")
+        self.assertEqual(bw.clean_text("Beijing 北京 is big."), "Beijing is big.")
 
     def test_sentences_keep_initials_and_abbreviations(self):
         s = bw.split_sentences("Albert E. Einstein lived in St. Louis. He was born in Ulm. He died in 1955.")
@@ -137,10 +156,34 @@ class TextTests(unittest.TestCase):
         html = ("<p><b>Angela Merkel</b> is a German stateswoman who served as Chancellor of Germany from 2005 to 2021, "
                 "and before that as leader of the CDU from 2000 to 2018 and as a minister. She was the first woman in the office.</p>")
         paras = bw.html_paragraphs(html)
-        long = bw.make_passage(paras, None, 220)
-        short = bw.make_passage(paras, None, 150)
-        self.assertLessEqual(len(short), 150)
+        long = bw.make_passage(paras, None, 220, slack=1.0)
+        short = bw.make_passage(paras, None, 150, slack=1.0)
+        self.assertLessEqual(len(short), 151)
         self.assertLess(len(short), len(long))
+
+    AGATHA = ("<p>Dame Agatha Mary Clarissa Christie, Lady Mallowan, DBE was an English author known for her 66 detective "
+              "novels and 14 short story collections, particularly those revolving around fictional detectives Hercule "
+              "Poirot and Miss Marple. She also wrote the world's longest-running play.</p>")
+    ARMSTRONG = ("<p>Neil Alden Armstrong was an American astronaut and aeronautical engineer who, in 1969, became the "
+                 "first person to walk on the Moon. He was also a naval aviator, test pilot, and university professor.</p>")
+
+    def test_cut_passage_ends_at_a_clause_not_mid_phrase(self):
+        p = bw.make_passage(bw.html_paragraphs(self.AGATHA), None, 150)
+        self.assertTrue(p.endswith("66 detective novels."), p)
+        p = bw.make_passage(bw.html_paragraphs(self.ARMSTRONG), None, 100)
+        self.assertTrue(p.endswith("aeronautical engineer."), p)            # not '... engineer who, in 1969.'
+
+    def test_sentence_a_little_over_the_cap_is_kept_whole(self):
+        p = bw.make_passage(bw.html_paragraphs(self.ARMSTRONG), None, 120)
+        self.assertTrue(p.endswith("to walk on the Moon."), p)
+        self.assertLessEqual(len(p), int(120 * bw.PASSAGE_SLACK))
+        p = bw.make_passage(bw.html_paragraphs(self.ARMSTRONG), None, 120, slack=1.0)
+        self.assertLessEqual(len(p), 121)
+
+    def test_cut_never_ends_on_a_dangling_word_or_bare_number(self):
+        text = "Zorbania is a small country known for her 66 " + "x" * 300
+        end = bw._clean_cut_end(text, 0, len("Zorbania is a small country known for her 66"), 10)
+        self.assertEqual(text[:end], "Zorbania is a small country")
 
     def test_when_did_x_die(self):
         self.assertEqual(bw.extract_topic("When did Mozart die?"), ("mozart", "die"))
@@ -505,6 +548,144 @@ class ClipAroundTests(unittest.TestCase):
         for word in out.split():
             self.assertIn(word.strip(".,"), source)
 
+
+
+
+def _page(text, infobox=""):
+    box = ('<table class="infobox"><tr><th>%s</th></tr></table>' % infobox) if infobox else ""
+    return "<html><body>%s<p>%s</p></body></html>" % (box, text)
+
+
+class ModelFirstTests(unittest.TestCase):
+    """--wiki-model-first: the model's answer is used only when Wikipedia confirms it, and then ADDED."""
+
+    def backend(self):
+        return FakeBackend({
+            "Light bulb": _page("Electric light is an artificial light source. Vasily Petrov developed the first "
+                                "persistent electric arc in 1802, and Humphry Davy demonstrated an arc light in 1806."),
+            "Thomas Edison": _page("Thomas Alva Edison was an American inventor and businessman. He grew up in Michigan "
+                                   "with little formal schooling. His inventions include the phonograph and early "
+                                   "versions of the electric light bulb."),
+            "Nikola Tesla": _page("Nikola Tesla was a Serbian-American engineer and inventor. He is known for his "
+                                  "contributions to the design of the alternating current electricity supply system."),
+            "Guglielmo Marconi": _page("Guglielmo Marconi was an Italian electrical engineer and inventor known for his "
+                                       "creation of a practical radio wave-based wireless telegraph system."),
+            "France": _page("France is a country in Western Europe. Its official language is French."),
+        })
+
+    def test_confirmed_answer_adds_a_second_passage(self):
+        r = bw.Wiki(self.backend(), answerer=lambda q: ("Thomas Edison", "Thomas Edison")).lookup("Who invented the light bulb?")
+        self.assertEqual(r["title"], "Light bulb")
+        self.assertEqual(r["extra"], "Thomas Edison")
+        self.assertEqual(r["via"], "title+model")
+        self.assertIn("Petrov", r["passage"])
+        self.assertIn("light bulb", r["passage"])        # Edison's sentence about the bulb, not his childhood
+        self.assertNotIn("Michigan", r["passage"])
+
+    def test_answer_title_redirect_falls_back_to_the_answer(self):
+        # the model names the topic article as its title: that article does not mention Edison, his own article does
+        r = bw.Wiki(self.backend(), answerer=lambda q: ("Thomas Edison", "Light bulb")).lookup("Who invented the light bulb?")
+        self.assertEqual(r.get("extra"), "Thomas Edison")
+
+    def test_unconfirmed_answer_is_ignored(self):
+        r = bw.Wiki(self.backend(), answerer=lambda q: ("Nikola Tesla", "Nikola Tesla")).lookup("Who invented the light bulb?")
+        self.assertEqual(r["via"], "title")
+        self.assertNotIn("extra", r)
+        self.assertNotIn("Tesla", r["passage"])
+
+    def test_no_topic_pattern_still_gets_the_confirmed_article(self):
+        self.assertIsNone(bw.extract_topic("Who invented the radio?"))
+        r = bw.Wiki(self.backend(), answerer=lambda q: ("Guglielmo Marconi", "Guglielmo Marconi")).lookup("Who invented the radio?")
+        self.assertEqual((r["title"], r["via"]), ("Guglielmo Marconi", "model"))
+        self.assertIn("radio", r["passage"])
+
+    def test_same_article_is_not_added_twice(self):
+        r = bw.Wiki(self.backend(), answerer=lambda q: ("French", "France")).lookup("What is the official language of France?")
+        self.assertEqual(r["via"], "title")
+        self.assertEqual(r["passage"].count("official language"), 1)
+
+    def test_unsure_failing_or_not_allowed_keeps_the_normal_result(self):
+        q = "Who invented the light bulb?"
+        normal = bw.Wiki(self.backend()).lookup(q)
+        def boom(_q):
+            raise RuntimeError("model down")
+        for answerer in (lambda _q: (None, None), lambda _q: None, boom):
+            r = bw.Wiki(self.backend(), answerer=answerer).lookup(q)
+            self.assertEqual((r["title"], r["passage"], r["via"]), (normal["title"], normal["passage"], normal["via"]))
+        called = []
+        r = bw.Wiki(self.backend(), answerer=lambda _q: called.append(1) or ("Thomas Edison", "Thomas Edison"),
+                    answer_ok=lambda _q: False).lookup(q)
+        self.assertEqual(called, [])
+        self.assertEqual(r["via"], "title")
+
+    def test_invented_answer_without_article_gives_nothing_new(self):
+        self.assertIsNone(bw.Wiki(self.backend(), answerer=lambda q: ("Ophelia Brandvold", "Ophelia Brandvold"))
+                          .lookup("Who invented the radio?"))
+
+
+class NameSubjectTests(unittest.TestCase):
+    def test_pronoun_start_gets_the_name(self):
+        self.assertEqual(bw.name_subject("She won the 1911 Nobel Prize in Chemistry for the discovery of radium.", "Marie Curie"),
+                         "Marie Curie won the 1911 Nobel Prize in Chemistry for the discovery of radium.")
+        self.assertEqual(bw.name_subject("He shared the 1945 Nobel Prize for the discovery of penicillin.", "Alexander Fleming"),
+                         "Alexander Fleming shared the 1945 Nobel Prize for the discovery of penicillin.")
+
+    def test_long_formal_name_is_shortened(self):
+        p = ("Dame Agatha Mary Clarissa Mallowan, Lady Mallowan, usually known by her first married name, Agatha Christie, "
+             "was an English author known for her 66 detective novels.")
+        self.assertEqual(bw.name_subject(p, "Agatha Christie"), "Agatha Christie was an English author known for her 66 detective novels.")
+
+    def test_normal_passages_are_unchanged(self):
+        for p, t in (("Albert Einstein was a German-born theoretical physicist.", "Albert Einstein"),
+                     ("It is the largest country in the world.", "Russia (country)"),
+                     ("He was born in Ulm. Albert Einstein later moved.", "Albert Einstein"),
+                     ("", "X")):
+            exp = p if not p.startswith("It is") else "Russia is the largest country in the world."
+            self.assertEqual(bw.name_subject(p, t), exp)
+
+
+class CrossCheckWikiTests(unittest.TestCase):
+    def test_answers_agree(self):
+        self.assertTrue(bw.answers_agree("The official language is French.", "French"))
+        self.assertTrue(bw.answers_agree("Thomas Edison is often credited with the light bulb.", "Thomas Edison"))
+        self.assertTrue(bw.answers_agree("Mount Everest is 8,849 metres tall.", "8,849 metres"))
+        self.assertFalse(bw.answers_agree("Petrov developed the first electric arc in 1802.", "Thomas Edison"))
+        self.assertFalse(bw.answers_agree("I don't know that.", "Thomas Edison"))
+        self.assertFalse(bw.answers_agree("Paris.", None))
+
+    def test_extend_with_answer(self):
+        w = bw.Wiki(ModelFirstTests().backend())
+        normal = w.lookup("Who invented the light bulb?")
+        r = w.extend_with_answer("Who invented the light bulb?", normal, "Thomas Edison", "Light bulb")
+        self.assertEqual(r["extra"], "Thomas Edison")
+        self.assertIn("light bulb", r["passage"])
+        self.assertNotIn("extra", normal)                  # the original result is not changed in place
+        same = w.extend_with_answer("Who invented the light bulb?", normal, "Nikola Tesla", "Nikola Tesla")
+        self.assertIs(same, normal)
+
+
+class PassageNamingTests(unittest.TestCase):
+    AGATHA = ("<html><body><p>Dame Agatha Mary Clarissa Mallowan, Lady Mallowan, usually known by her first married name, "
+              "Agatha Christie, was an English author known for her 66 detective novels and 14 short-story collections, "
+              "particularly those revolving around fictional detectives Hercule Poirot and Miss Marple.</p></body></html>")
+
+    def test_short_passage_keeps_what_she_was(self):
+        paras = bw._parse(self.AGATHA).paragraphs
+        p = bw.make_passage(paras, None, 150, 2, title="Agatha Christie")
+        self.assertTrue(p.startswith("Agatha Christie was an English author"), p)
+        self.assertNotIn("Mallowan", p)
+
+    def test_lookup_names_the_subject(self):
+        b = FakeBackend({"Agatha Christie": self.AGATHA})
+        r = bw.Wiki(b, short_chars=150).lookup("Who was Agatha Christie?")
+        self.assertIn("English author", r["passage"])
+
+    def test_confirming_passage_can_lead(self):
+        w = bw.Wiki(ModelFirstTests().backend())
+        normal = w.lookup("Who invented the light bulb?")
+        r = w.extend_with_answer("Who invented the light bulb?", normal, "Thomas Edison", "Thomas Edison", first=True)
+        self.assertTrue(r["passage"].startswith("Thomas"), r["passage"])
+        self.assertIn("Petrov", r["passage"])
 
 if __name__ == "__main__":
     unittest.main()

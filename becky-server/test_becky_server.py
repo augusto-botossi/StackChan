@@ -585,6 +585,29 @@ class RecordingModelServer(BaseHTTPRequestHandler):
         pass
 
 
+class MetaCommentTests(unittest.TestCase):
+    PASSAGE = "From Wikipedia: Dame Agatha Mary Clarissa Christie was an English writer known for her"
+
+    def test_comment_about_the_passage_becomes_a_refusal(self):
+        raw = "The text cuts off there, so I don't know the full details about what she is known for."
+        answer, actions = bs.guard_answer("Who was Agatha Christie?", self.PASSAGE, raw, wiki=True)
+        self.assertEqual(answer, bs.REFUSAL)
+        self.assertIn("meta_comment", actions)
+        answer, _ = bs.guard_answer("Who was Agatha Christie?", self.PASSAGE,
+                                    "According to the passage, she was an English writer.", wiki=True)
+        self.assertEqual(answer, bs.REFUSAL)
+
+    def test_normal_answers_and_open_answers_are_untouched(self):
+        answer, actions = bs.guard_answer("Who was Agatha Christie?", self.PASSAGE,
+                                          "Agatha Christie was an English writer.", wiki=True)
+        self.assertEqual(answer, "Agatha Christie was an English writer.")
+        self.assertNotIn("meta_comment", actions)
+        # without a passage there is nothing to comment on: the rule only applies to Wikipedia answers
+        answer, actions = bs.guard_answer("What is a text editor?", "", "A text editor is a program that edits the text "
+                                          "of files.", open_=True)
+        self.assertNotIn("meta_comment", actions)
+
+
 class BackendSmokeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -635,6 +658,17 @@ class BackendSmokeTests(unittest.TestCase):
         self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": False})
         self.assertNotIn("options", body)
         self.assertEqual(body["messages"][0]["role"], "system")
+
+    def test_openai_nothink_override_replaces_the_default_fields(self):
+        RecordingModelServer.replies = ["Berlin."]
+        b = self.becky("openai")
+        b.openai_nothink = {"reasoning_effort": "off"}
+        b.call_model("Q?")
+        path, body = self.posts()[0]
+        self.assertEqual(body["reasoning_effort"], "off")
+        self.assertNotIn("chat_template_kwargs", body)
+        # the class default is untouched for other instances
+        self.assertEqual(bs.Becky.openai_nothink["reasoning_effort"], "none")
 
     def test_openai_url_with_v1_suffix_and_no_thinking_fields_when_think_unset(self):
         RecordingModelServer.replies = ["Berlin."]
@@ -687,6 +721,89 @@ class BackendSmokeTests(unittest.TestCase):
         b.ask({"question": "What is the currency of South Korea?", "facts": FACTS})
         self.assertEqual([x["options"]["num_predict"] for p, x in self.posts()], [30, 30])
 
+
+
+
+class ParseAnswerTitleTests(unittest.TestCase):
+    def test_forms(self):
+        import becky_server as srv
+        self.assertEqual(srv.parse_answer_title("Thomas Edison | Thomas Edison"), ("Thomas Edison", "Thomas Edison"))
+        self.assertEqual(srv.parse_answer_title("A: the Rhine | Rhine."), ("the Rhine", "Rhine"))
+        self.assertEqual(srv.parse_answer_title("Paris"), ("Paris", "Paris"))
+        self.assertEqual(srv.parse_answer_title("none"), (None, None))
+        self.assertEqual(srv.parse_answer_title("None."), (None, None))
+        self.assertEqual(srv.parse_answer_title(""), (None, None))
+        self.assertEqual(srv.parse_answer_title("Caracas | Caracas\nextra line"), ("Caracas", "Caracas"))
+
+
+class CrossWiki(FakeWiki):
+    def __init__(self, hit, extended):
+        super().__init__(hit)
+        self.extended = extended
+        self.extend_calls = []
+
+    def extend_with_answer(self, question, r, answer, title, first=False):
+        self.extend_calls.append((answer, title, first))
+        return self.extended
+
+
+class CrossCheckTests(unittest.TestCase):
+    def becky(self, wiki, replies, proposal):
+        b = bs.Becky("test-model", "http://127.0.0.1:9", bs.SYSTEM_PROMPT + bs.WIKI_PROMPT_ADDENDUM, timeout=2, wiki=wiki)
+        b.cross_check = True
+        b.calls, b.proposals = [], []
+        it = iter(replies)
+
+        def call_model(user_message, timeout=None, system=None, num_predict=None):
+            b.calls.append(user_message)
+            return {"message": {"content": next(it)}}
+
+        def propose_answer(question, lock=True):
+            b.proposals.append((question, lock))
+            return proposal
+        b.call_model = call_model
+        b.propose_answer = propose_answer
+        return b
+
+    def test_disagreement_is_resolved_with_the_confirmed_article(self):
+        hit = wiki_hit("Vasily Petrov developed the first persistent electric arc in 1802.", "Electric light")
+        edison = "Thomas Edison was an American inventor whose inventions include the electric light bulb."
+        ext = dict(hit, passage=edison + " " + hit["passage"], via="title+model", extra="Thomas Edison", extra_passage=edison)
+        b = self.becky(CrossWiki(hit, ext), ["Vasily Petrov developed the first persistent electric arc in 1802.",
+                                             "Thomas Edison invented the electric light bulb."], ("Thomas Edison", "Thomas Edison"))
+        out = b.ask({"question": "Who invented the light bulb?", "facts": FACTS})
+        self.assertIn("Thomas Edison", out["answer"])
+        self.assertIn("cross_resolved", out["guard"])
+        self.assertEqual(out["wiki"]["extra"], "Thomas Edison")
+        self.assertEqual(len(b.calls), 2)
+        self.assertEqual(b.proposals[0][1], False)          # asked beside the main answer, without the lock
+        self.assertNotIn("Petrov", b.calls[1])              # the second answer sees the confirming passage alone
+
+    def test_agreement_needs_no_second_call(self):
+        hit = wiki_hit("France is a country in Western Europe. Its official language is French.", "France")
+        w = CrossWiki(hit, None)
+        b = self.becky(w, ["The official language is French."], ("French", "French language"))
+        out = b.ask({"question": "What is the official language of France?", "facts": FACTS})
+        self.assertEqual(out["answer"], "The official language is French.")
+        self.assertIn("cross_agree", out["guard"])
+        self.assertEqual((len(b.calls), w.extend_calls), (1, []))
+
+    def test_unconfirmed_model_answer_changes_nothing(self):
+        hit = wiki_hit("Vasily Petrov developed the first persistent electric arc in 1802.", "Electric light")
+        b = self.becky(CrossWiki(hit, hit), ["Vasily Petrov developed the first persistent electric arc in 1802."],
+                       ("Nikola Tesla", "Nikola Tesla"))
+        out = b.ask({"question": "Who invented the light bulb?", "facts": FACTS})
+        self.assertIn("Petrov", out["answer"])
+        self.assertIn("cross_unconfirmed", out["guard"])
+        self.assertEqual(len(b.calls), 1)
+
+    def test_not_used_for_populations_or_office_holders(self):
+        FakeOllama.reply = "I don't know that."
+        for q in ("How many people live in Kronberg im Taunus?", "Who is the mayor of Hanau?"):
+            b = self.becky(CrossWiki(wiki_hit("Kronberg is a town in Hesse.", "Kronberg im Taunus"), None),
+                           ["I don't know that.", "I don't know that."], ("Someone", "Someone"))
+            b.ask({"question": q, "facts": FACTS})
+            self.assertEqual(b.proposals, [], q)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

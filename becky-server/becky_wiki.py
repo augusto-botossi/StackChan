@@ -30,6 +30,9 @@ _LOCAL_HEAD = re.compile(r"^(time|date|day|weather|temperature|humidity|forecast
 _ARITHMETIC = re.compile(r"\d|\b(plus|minus|times|divided|multiplied|squared|equals?|percent)\b")
 
 # (regex, focus word or None). The first group is the topic. Order matters.
+_FIELDS = (r"capital|population|largest city|currency|official language|area|height|length|highest point|"
+           r"president|prime minister|founder|author")
+
 _PATTERNS = [
     (re.compile(r"^when (?:was|were|is|did) (?:the )?(.+?) (born|built|founded|invented|discovered|created|"
                 r"established|died|die|written|painted|completed|opened|started|ended)$"), 2),
@@ -41,8 +44,11 @@ _PATTERNS = [
      "many"),
     (re.compile(r"^how many ([a-z]+(?: [a-z]+)?) (?:does|do|did|has|have|had) (?:the )?(.+?)(?: have| had| contain| include)?$"),
      "many"),
-    (re.compile(r"^(?:what is|what's|what was) the (capital|population|largest city|currency|official language|"
-                r"area|height|length|highest point|president|prime minister|founder|author) of (?:the )?(.+)$"), "swap"),
+    (re.compile(r"^(?:what is|what's|what was) the (" + _FIELDS + r") of (?:the )?(.+)$"), "swap"),
+    # 'can you tell me the capital of Brazil' (prefix already stripped), 'tell me the population of Kronberg',
+    # 'do you know what the capital of Brazil is'
+    (re.compile(r"^(?:tell me |tell us )?(?:what )?the (" + _FIELDS + r") of (?:the )?(.+?)(?: is| was| are| were)?$"),
+     "swap"),
     (re.compile(r"^(?:tell me|tell us) (?:something )?about (?:the )?(.+)$"), None),
     (re.compile(r"^what do you know about (?:the )?(.+)$"), None),
     (re.compile(r"^(?:explain|define|describe) (?:the )?(.+)$"), None),
@@ -260,6 +266,16 @@ def html_links(html_text):
     return _parse(html_text).links
 
 
+_KEEP = re.compile(r"[\x20-\x7EÀ-ɏ]+")
+
+
+def _latin_base(m):
+    """A letter outside ASCII and Latin-1/Extended-A/B (e.g. Vietnamese "ồ" in "đồng") becomes its base letter
+    without accents; anything that has no Latin base (Chinese, Arabic, symbols) becomes a space."""
+    base = "".join(c for c in unicodedata.normalize("NFKD", m.group()) if not unicodedata.combining(c))
+    return base if base and _KEEP.fullmatch(base) else " "
+
+
 def clean_text(text):
     """Remove what the English voice reads badly: brackets, citations, non-Latin script."""
     t = re.sub(r"\[[^\]]{0,20}\]", "", text)                       # [1], [a], [citation needed]
@@ -275,7 +291,7 @@ def clean_text(text):
     for src, dst in ((chr(0xb0), " degrees "), (chr(0xd7), " times "), (chr(0xb1), " plus or minus "),
                      (chr(0x2248), " about "), (chr(0x2212), "-"), (chr(0xbd), " one half "), (chr(0xbc), " one quarter ")):
         t = t.replace(src, dst)
-    t = re.sub(r"[^\x20-\x7EÀ-ɏ]", " ", t)               # keep ASCII and Latin letters
+    t = re.sub(r"[^\x20-\x7EÀ-ɏ]", _latin_base, t)        # keep ASCII and Latin letters; "ồ" -> "o", other scripts -> " "
     t = re.sub(r"\s+([,.;:!?])", r"\1", t)
     t = re.sub(r"\s{2,}", " ", t).strip()
     t = re.sub(r"^[,;:\s-]+", "", t)
@@ -388,10 +404,51 @@ def _clip_around(text, anchors, max_chars, need_digit=False):
         prv = text.rfind(" ", start, end)
         if prv >= hi:
             end = prv
+        end = _clean_cut_end(text, start, end, hi)
     out = text[start:end].strip(" ,;:")
     if end < len(text) and not out.endswith((".", "!", "?")):
         out += "."
     return out
+
+
+PASSAGE_SLACK = 1.3     # a sentence that ends within 30% over the cap is kept whole instead of being cut
+
+# where a cut passage may end: before a comma, semicolon, colon, dash or bracket, or before a word that starts a new clause
+_CLAUSE_BREAK = re.compile(r"(?=,\s|;\s|:\s|\s[-\u2013\u2014]\s|\s\()|\s(?=(?:and|but|while|whereas|who|which|where|whose|"
+                           r"particularly|especially|including|although|though|after|before|when|with)\b)")
+_OPENER = re.compile(r"\s(?:who|whom|whose|which|where|when|while|whereas|although|though)\b")
+# words a cut passage must not end on ('... known for her.')
+_DANGLING = {"a", "an", "the", "of", "for", "to", "in", "on", "at", "by", "with", "from", "and", "or", "but", "as", "her",
+             "his", "its", "their", "our", "my", "your", "who", "which", "that", "than", "is", "was", "were", "are", "be",
+             "been", "has", "had", "have", "about", "into", "over", "under", "between", "known", "called", "named", "became",
+             "first", "most", "more", "some", "many", "several", "this", "these", "those", "such", "very", "both"}
+
+
+def _clean_cut_end(text, start, end, keep):
+    """End of a cut passage that does not stop mid-phrase: the last clause boundary in the second half of
+    text[start:end] ('... known for her 66 detective novels'), else the word cut with dangling words and bare
+    numbers removed from its end ('... known for her 66' -> '... known'). Never cuts before keep (the focus
+    word and its number)."""
+    seg = text[start:end]
+    floor = max(keep - start, int(len(seg) * 0.45))
+    breaks = [m.start() for m in _CLAUSE_BREAK.finditer(seg) if m.start() >= floor]
+    if breaks:
+        cut = breaks[-1]
+        # '... engineer who, in 1969' -> '... engineer': a relative clause just opened is dropped, not left hanging
+        opener = None
+        for m in _OPENER.finditer(seg, 0, cut):
+            opener = m.start()
+        if opener is not None and opener >= keep - start and opener > 0 and cut - opener < 40:
+            cut = opener
+        return start + cut
+    words = seg.split(" ")
+    while len(words) > 1:
+        last = words[-1].strip(" ,;:").lower()
+        if (last in _DANGLING or re.fullmatch(r"[\d,.]+", last)) and len(" ".join(words[:-1])) >= keep - start:
+            words.pop()
+        else:
+            break
+    return start + len(" ".join(words))
 
 
 def _fold_title(text):
@@ -416,7 +473,7 @@ def title_matches_topic(topic, title):
     return t == p or t.startswith(p + " ") or p.startswith(t + " ")
 
 
-def make_passage(paragraphs, focus=None, max_chars=260, max_sentences=2, infobox=None):
+def make_passage(paragraphs, focus=None, max_chars=260, max_sentences=2, infobox=None, slack=None, title=None):
     """First sentence of the lead; then the next sentence, or - if a focus word such as 'tall' or
     'capital' is given - the first later sentence of the lead (or a line of the infobox) that carries the
     answer (for numbers it must contain a digit). A focus that is nowhere gives '' (nothing is better than
@@ -424,6 +481,8 @@ def make_passage(paragraphs, focus=None, max_chars=260, max_sentences=2, infobox
     paras = lead_paragraphs(paragraphs)
     if not paras:
         return ""
+    if title:                       # 'Dame ..., usually known as X, was ...' -> 'X was ...' BEFORE the passage is cut
+        paras = [name_subject(paras[0], title)] + paras[1:]
     base = paras[0] if len(paras[0]) >= 120 or len(paras) < 2 else paras[0] + " " + paras[1]
     sents = split_sentences(base)
     if not sents:
@@ -469,15 +528,16 @@ def make_passage(paragraphs, focus=None, max_chars=260, max_sentences=2, infobox
         chosen.append(sents[1])
     chosen = chosen[:max_sentences]
     out = " ".join(chosen)
+    soft = int(max_chars * (PASSAGE_SLACK if slack is None else slack))    # whole sentences may run a little over
     if len(out) > max_chars:
         if focus_sentence and focus_sentence != chosen[0]:
-            out = focus_sentence if len(focus_sentence) <= max_chars else _clip_around(focus_sentence, words, max_chars, need_digit)
-        elif len(chosen[0]) <= max_chars:
+            out = focus_sentence if len(focus_sentence) <= soft else _clip_around(focus_sentence, words, max_chars, need_digit)
+        elif len(chosen[0]) <= soft:
             out = chosen[0]
         elif focus_sentence == chosen[0]:                         # the first sentence is the answer but too long
             out = _clip_around(chosen[0], words, max_chars, need_digit)
-        else:
-            out = chosen[0][:max_chars].rsplit(" ", 1)[0] + "."
+        else:                                                     # cut from the start, at a clause boundary
+            out = _clip_around(chosen[0], (), max_chars)
     return out
 
 
@@ -563,6 +623,72 @@ class ZimBackend:
             return []
 
 
+# --- every passage names its subject ---------------------------------------------------------------------------
+_PRONOUN_START = re.compile(r"^(He|She|They|It)\s+(?=\w)")
+_KNOWN_AS = re.compile(r"^.{3,160}?,\s+(?:usually|commonly|better|best|popularly|professionally|often|simply)\s+known\s+"
+                       r"(?:as|by\s+(?:\w+\s+){0,4}name)\s*,?\s*")
+
+
+def name_subject(passage, title):
+    """A passage must say who or what it is about: 'She won the 1911 Nobel Prize ...' (a later sentence cut out of
+    'Marie Curie') -> 'Marie Curie won ...'; 'Dame Agatha Mary Clarissa Mallowan, Lady Mallowan, usually known by her
+    first married name, Agatha Christie, was an English author ...' -> 'Agatha Christie was an English author ...'."""
+    if not passage or not title:
+        return passage
+    name = re.sub(r"\s*\([^)]*\)", "", title).split(",")[0].strip()
+    if not name:
+        return passage
+    m = _KNOWN_AS.match(passage)
+    if m and passage[m.end():].lower().startswith(name.lower()):
+        rest = passage[m.end() + len(name):].lstrip(" ,")
+        if re.match(r"(?:was|is|were|are)\b", rest):
+            passage = name + " " + rest
+    m = _PRONOUN_START.match(passage)
+    if m and name.split()[-1].lower() not in passage[:120].lower():
+        passage = name + " " + passage[m.end():]
+    return passage
+
+
+# --- model first, then confirmed in Wikipedia (--wiki-model-first) ------------------------------------------
+_MF_STOP = set("""a an the of in on at to for from by with and or is are was were be been being do does did what which who
+whom whose when where why how many much there their its it this that these those into about as than then so can could
+would will shall should may might must please hey becky okay ok tell me you know name called call""".split())
+
+
+def _mf_words(text):
+    """Content words of a question or answer, lower case, without accents and question words."""
+    t = unicodedata.normalize("NFKD", (text or "").lower()).encode("ascii", "ignore").decode()
+    return [w for w in re.findall(r"[a-z0-9]+", t) if w not in _MF_STOP and len(w) > 1]
+
+
+def _mf_hits(words, text):
+    """How many of the words occur in the text; a 5-letter prefix match, so river/rivers or invent/inventor count."""
+    stems = {w[:5] for w in _mf_words(text)}
+    return sum(1 for w in words if w[:5] in stems)
+
+
+def model_answer_confirmed(question, answer, art):
+    """Does the article confirm the model's answer? Its opening (lead, infobox, title) must mention the answer and
+    at least half of the question's content words ('Who invented the light bulb?' + 'Thomas Edison': the Thomas
+    Edison article must mention the light bulb)."""
+    qw = list(dict.fromkeys(_mf_words(question)))
+    aw = _mf_words(answer)
+    if not qw or not aw or not art:
+        return False
+    lead = " ".join(lead_paragraphs(art[1], 4)) + " " + " ".join(art[2] or []) + " " + art[0]
+    return _mf_hits(aw, lead) >= max(1, (len(aw) + 1) // 2) and _mf_hits(qw, lead) >= max(1, (len(qw) + 1) // 2)
+
+
+
+def answers_agree(answer, model_answer):
+    """--wiki-cross-check: does Becky's answer already contain the model's own answer (at least half of its words)?
+    'The official language is French.' / 'French' -> True; 'Petrov developed the first arc ...' / 'Thomas Edison' -> False.
+    An "I don't know" never agrees."""
+    if not answer or not model_answer or "know that" in answer.lower():
+        return False
+    aw = _mf_words(model_answer)
+    return bool(aw) and _mf_hits(aw, answer) >= max(1, (len(aw) + 1) // 2)
+
 class Wiki:
     """proposer(question) -> a likely article title or None ('What is the highest mountain?' -> 'Mount Everest').
     When it is set and no article title matches the topic, the proposed title is looked up like any other.
@@ -570,7 +696,13 @@ class Wiki:
     nothing), the best full-text matches are offered to it. Both are optional and need a model."""
 
     def __init__(self, backend, max_chars=260, max_sentences=2, short_chars=None, chooser=None, fulltext_n=5,
-                 proposer=None):
+                 proposer=None, slack=None, answerer=None, answer_ok=None):
+        # answerer(question) -> (answer, article title) or (None, None): the model's own answer, used only when the
+        # article confirms it (model_answer_confirmed); its passage is ADDED to the normal one. answer_ok(question)
+        # says whether the question may use it at all (not populations, office holders, local questions).
+        self.answerer = answerer
+        self.answer_ok = answer_ok
+        self.slack = slack              # whole sentences may run this factor over the cap (None = PASSAGE_SLACK)
         self.proposer = proposer
         self.chooser = chooser
         self.fulltext_n = fulltext_n
@@ -692,11 +824,17 @@ class Wiki:
         return None
 
     def lookup(self, question):
-        """-> dict(topic, title, passage, ms) or None (not a knowledge question / no article)."""
+        """-> dict(topic, title, passage, ms, via, ...) or None (not a knowledge question / no article)."""
         t0 = time.time()
         ex = extract_topic(question)
-        if not ex:
-            return None
+        r = self._lookup_topic(question, ex) if ex else None
+        if self.answerer is not None and (self.answer_ok is None or self.answer_ok(question)):
+            r = self._add_model_answer(question, ex, r)
+        if r:
+            r["ms"] = int((time.time() - t0) * 1000)
+        return r
+
+    def _lookup_topic(self, question, ex):
         topic, focus = ex
         if not focus:
             focus = superlative_focus(topic)
@@ -709,11 +847,61 @@ class Wiki:
         limit = self.max_chars
         if not focus and self.short_chars:
             limit = min(limit, self.short_chars)
-        passage = make_passage(paras, focus, limit, self.max_sentences, infobox=infobox)
+        passage = name_subject(make_passage(paras, focus, limit, self.max_sentences, infobox=infobox, slack=self.slack,
+                                            title=title), title)
         if not passage:
             return None
-        return {"topic": topic, "title": title, "passage": passage, "ms": int((time.time() - t0) * 1000),
+        return {"topic": topic, "title": title, "passage": passage, "ms": 0,
                 "via": info.get("via", "title"), "choices": info.get("choices"), "proposed": info.get("proposed")}
+
+    def _add_model_answer(self, question, ex, r):
+        """--wiki-model-first: ask the model for its answer and the article that confirms it, then extend_with_answer."""
+        try:
+            answer, title = self.answerer(question) or (None, None)
+        except Exception:  # noqa  (model not reachable, timeout ...): keep the normal result
+            return r
+        if r is not None:
+            r["model_answer"] = answer
+        return self.extend_with_answer(question, r, answer, title, ex=ex)
+
+    def confirm_answer(self, question, answer, title):
+        """The article (title, paragraphs, infobox) that confirms the model's answer, or None. The proposed title is
+        tried first, then the answer itself as a title; lists never count."""
+        if not answer:
+            return None
+        for cand in dict.fromkeys(c for c in (title, answer) if c):
+            got = self._by_title(cand, set())
+            if got and not re.match(r"(?:Lists?|Outline|Index) of ", got[0]) and model_answer_confirmed(question, answer, got):
+                return got
+        return None
+
+    def extend_with_answer(self, question, r, answer, title, ex=False, first=False):
+        """When an article confirms the model's answer and is not the article already found, add its passage (cut
+        around the question's topic, naming its subject) to r, or make a result from it alone. Returns r (changed or
+        not); r gets "extra" (or via "model") only when something was added."""
+        art = self.confirm_answer(question, answer, title)
+        if art is None or (r is not None and art[0] == r["title"]):
+            return r
+        if ex is False:
+            ex = extract_topic(question)
+        topic = ex[0] if ex else None
+        passage = make_passage(art[1], topic, self.max_chars, self.max_sentences, slack=self.slack, title=art[0]) if topic else ""
+        if not passage:
+            passage = make_passage(art[1], None, self.max_chars, self.max_sentences, slack=self.slack, title=art[0])
+        passage = name_subject(passage, art[0])
+        if not passage:
+            return r
+        if r is None:
+            return {"topic": topic or "", "title": art[0], "passage": passage, "ms": 0, "via": "model",
+                    "choices": None, "proposed": None, "model_answer": answer, "extra_passage": passage}
+        r = dict(r)
+        r["extra_passage"] = passage            # the confirming passage alone (the cross-check answers from it)
+        # first=True (cross-check after a disagreement): the confirming passage leads, the article found first follows
+        r["passage"] = (passage + " " + r["passage"]) if first else (r["passage"] + " " + passage)
+        r["via"] = r.get("via", "title") + "+model"
+        r["extra"] = art[0]
+        r["model_answer"] = answer
+        return r
 
     def fact(self, question):
         """The fact sentence(s) for the model prompt, or '' when there is nothing."""
