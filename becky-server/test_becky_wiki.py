@@ -438,7 +438,7 @@ class InfoboxTests(unittest.TestCase):
     def test_article_and_find_return_title_paragraphs_infobox(self):
         b = FakeBackend({"Kronberg im Taunus": KRONBERG_PAGE}, {"kronberg im taunus": ["Kronberg im Taunus"]})
         found = bw.Wiki(b).find("kronberg im taunus")
-        self.assertEqual(len(found), 3)
+        self.assertEqual(len(found), 4)   # title, paragraphs, infobox, sections
         self.assertEqual(found[0], "Kronberg im Taunus")
         self.assertTrue(any("18,671" in l for l in found[2]))
 
@@ -686,6 +686,111 @@ class PassageNamingTests(unittest.TestCase):
         r = w.extend_with_answer("Who invented the light bulb?", normal, "Thomas Edison", "Thomas Edison", first=True)
         self.assertTrue(r["passage"].startswith("Thomas"), r["passage"])
         self.assertIn("Petrov", r["passage"])
+
+
+class SectionTests(unittest.TestCase):
+    PAGE = ("<html><body><table class='infobox'><tr><th>Born</th><td>1847</td></tr></table>"
+            "<p>Thomas Edison was an American inventor.</p><p>He developed many devices.</p>"
+            "<div class='mw-heading mw-heading2'><h2 id='Early_life'>Early life</h2></div>"
+            "<p>Edison was born in Milan, Ohio.</p>"
+            "<div class='mw-heading mw-heading2'><h2 id='Career'>Career</h2></div><p>Career intro text.</p>"
+            "<div class='mw-heading mw-heading3'><h3 id='Light_bulb'>Light bulb</h3></div>"
+            "<p>In 1879 Edison demonstrated a practical incandescent light bulb.</p>"
+            "<h4>Details</h4><p>A carbon filament was used.</p></body></html>")
+
+    def test_sections_and_lead(self):
+        p = bw._parse(self.PAGE)
+        self.assertEqual(p.lead_count, 2)
+        self.assertEqual(p.para_sections, ["", "", "Early life", "Career", "Career / Light bulb", "Career / Light bulb"])
+        self.assertEqual(len(p.paragraphs), len(p.para_sections))
+        self.assertEqual(p.infobox, ["Born: 1847."])
+
+    def test_html_sections(self):
+        secs = bw.html_sections(self.PAGE)
+        self.assertEqual([s for s, _ in secs], ["", "Early life", "Career", "Career / Light bulb"])
+        self.assertIn("1879", secs[-1][1][0])
+
+    def test_paragraphs_unchanged(self):
+        self.assertEqual(bw.html_paragraphs(self.PAGE)[0], "Thomas Edison was an American inventor.")
+        self.assertNotIn("Early life", " ".join(bw.html_paragraphs(self.PAGE)))
+
+    def test_real_kronberg_sections_if_dumped(self):
+        import os
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kronberg_infobox.html")
+        if not os.path.exists(path):
+            self.skipTest("kronberg_infobox.html not present")
+        with open(path, encoding="utf-8") as f:
+            p = bw._parse(f.read())
+        self.assertGreaterEqual(p.lead_count, 1)
+        names = {s.split(" / ")[0] for s in p.para_sections}
+        self.assertTrue({"Geography", "History"} <= names, names)
+
+
+def _h2(name):
+    return "<div class='mw-heading mw-heading2'><h2>%s</h2></div>" % name
+
+
+class LeadRuleTests(unittest.TestCase):
+    """2026-12-14: the focus is looked for in the real lead, then the infobox, then sections named like the focus,
+    then the old 8-paragraph window (sentences taken from the dumped ZIM articles)."""
+    SWEDEN = ("<html><body><table class='infobox'><tr><th>Capital</th><td>Stockholm</td></tr>"
+              "<tr><th>Official languages</th><td>Swedish</td></tr></table>"
+              "<p>Sweden, formally the Kingdom of Sweden, is a Nordic country located on the Scandinavian Peninsula in "
+              "Northern Europe. It borders Norway to the west and north.</p>"
+              "<p>Sweden has been inhabited since prehistoric times around 12,000 BC.</p>"
+              + _h2("Etymology") +
+              "<p>Some Finnic languages, such as Finnish and Estonian, use the terms Ruotsi and Rootsi; these variations "
+              "refer to the Rus' people who inhabited the coastal areas of Roslagen.</p>"
+              + _h2("Demographics") + "<div class='mw-heading mw-heading3'><h3>Language</h3></div>"
+              "<p>The official language of Sweden is Swedish, a North Germanic language, related and very similar to "
+              "Danish and Norwegian.</p></body></html>")
+    EDISON = ("<html><body><table class='infobox'><tr><th>Known for</th><td>Phonograph, Electric light</td></tr></table>"
+              "<p>Thomas Alva Edison was an American inventor and businessman. He grew up in Michigan with little "
+              "formal schooling and began working at a young age.</p>"
+              "<p>In 1878, Edison began working on an electrical lighting system which he hoped would replace the common "
+              "gas lamps. Going from electrical light bulb to the modern electric grid took decades of invention, "
+              "investment, and influence.</p>"
+              + _h2("Early life") + "<p>Edison was born in Milan, Ohio, and grew up in Port Huron, Michigan.</p>"
+              + _h2("Electric light") +
+              "<p>The incandescent light bulb patented by Edison began to gain widespread popularity in Europe as well."
+              "</p></body></html>")
+    LIGHT = ("<html><body><p>Electric light is an artificial light source. Vasily Vladimirovich Petrov developed the first "
+             "persistent electric arc in 1802, and English chemist Humphry Davy gave a practical demonstration of an arc "
+             "light in 1806.</p></body></html>")
+
+    def test_sweden_language_comes_from_the_infobox_not_etymology(self):
+        b = FakeBackend({"Sweden": self.SWEDEN}, {"sweden": ["Sweden"]})
+        r = bw.Wiki(b).lookup("What is the official language of Sweden?")
+        self.assertIn("Swedish", r["passage"])
+        self.assertNotIn("Ruotsi", r["passage"])
+
+    def test_section_named_like_the_focus(self):
+        p = bw._parse(self.SWEDEN)
+        out = bw.make_passage(p.paragraphs, "official language", 220, 2, infobox=None, title="Sweden",
+                              sections=p.para_sections)
+        self.assertIn("official language of Sweden is Swedish", out)
+
+    def test_without_sections_the_old_window_stays(self):
+        p = bw._parse(self.SWEDEN)
+        out = bw.make_passage(p.paragraphs, "official language", 220, 2, infobox=p.infobox, title="Sweden")
+        self.assertIn("Ruotsi", out)          # documents the old behaviour this change avoids
+
+    def test_confirming_passage_must_make_the_claim(self):
+        b = FakeBackend({"Electric light": self.LIGHT, "Thomas Edison": self.EDISON},
+                        {"light bulb": ["Electric light"]})
+        w = bw.Wiki(b)
+        normal = w.lookup("Who invented the light bulb?")
+        r = w.extend_with_answer("Who invented the light bulb?", normal, "Thomas Edison", "Thomas Edison", first=True)
+        self.assertIn("patented by Edison", r["extra_passage"])
+        self.assertNotIn("took decades", r["extra_passage"])
+
+    def test_claim_missing_falls_back_to_the_topic(self):
+        page = "<html><body><p>Thomas Edison was an American inventor. His work included the electric light bulb.</p></body></html>"
+        b = FakeBackend({"Electric light": self.LIGHT, "Thomas Edison": page}, {"light bulb": ["Electric light"]})
+        w = bw.Wiki(b)
+        r = w.extend_with_answer("Who invented the light bulb?", w.lookup("Who invented the light bulb?"),
+                                 "Thomas Edison", "Thomas Edison", first=True)
+        self.assertIn("light bulb", r["extra_passage"])
 
 if __name__ == "__main__":
     unittest.main()
