@@ -403,6 +403,10 @@ def build_facts(question, facts):
 # ----------------------------------------------------------------------------
 _EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D]")
 _REFUSAL_SENTENCE = re.compile(r"^\s*i don['\u2019]t know\b[^.!?]*[.!?]?\s*$", re.I)
+# The model talks about the Wikipedia passage instead of answering ("The text cuts off there, so I don't know...",
+# seen once with Qwen4 on 2026-12-10). Treated as a refusal, so the model-only retry gets a chance.
+_META_COMMENT = re.compile(r"\b(?:the|this|that) (?:text|passage|excerpt|snippet|article|provided (?:text|information)|"
+                           r"given (?:text|information))\b|\bcuts? off\b", re.I)
 
 
 def split_sentences(text):
@@ -460,6 +464,10 @@ def guard_answer(question, facts_text, raw, wiki=False, open_=False):
     # a lone refusal is normalized to the exact phrase
     if len(sentences) == 1 and _REFUSAL_SENTENCE.match(sentences[0]):
         return REFUSAL, actions
+
+    # a comment about the passage is not an answer
+    if wiki and _META_COMMENT.search(text):
+        return REFUSAL, actions + ["meta_comment"]
 
     context = (question + " " + facts_text).lower()
 
@@ -530,6 +538,32 @@ def parse_titles(text, limit=2):
     return out[:limit]
 
 
+MODEL_FIRST_PROMPT = ("Answer the question in a few words, then give the title of the English Wikipedia article that "
+                      "confirms the answer. Reply in exactly this form: answer | article title\n"
+                      "If you do not know, or the question is about a private person, a small local matter or something "
+                      "that changes (such as who holds an office now), reply only: none\n"
+                      "Q: Who painted the Mona Lisa? A: Leonardo da Vinci | Leonardo da Vinci\n"
+                      "Q: What is the capital of Australia? A: Canberra | Canberra\n"
+                      "Q: How tall is Mount Everest? A: 8,849 metres | Mount Everest\n"
+                      "Q: %s A:")
+
+
+def parse_answer_title(text):
+    """'Thomas Edison | Thomas Edison' -> ('Thomas Edison', 'Thomas Edison'); 'none' or '' -> (None, None);
+    an answer without '|' is used as its own title."""
+    line = (text or "").strip().splitlines()[0].strip() if (text or "").strip() else ""
+    line = re.sub(r"^(?:A:|Answer:)\s*", "", line, flags=re.I).strip()
+    if not line or re.match(r"(?i)none\b", line):
+        return None, None
+    if "|" not in line:
+        t = line.strip(" .\"'")
+        return (t, t) if t else (None, None)
+    ans, title = [x.strip(" .\"'") for x in line.split("|", 1)]
+    if not ans or re.match(r"(?i)none\b", ans):
+        return None, None
+    return ans, (title or ans)
+
+
 def parse_choice(text):
     """'2' / '2.' / 'Article 2' -> 1 (index); '0', '' or no digit -> None."""
     m = re.search(r"\d+", text or "")
@@ -556,11 +590,16 @@ class Becky:
         self.radio = radio               # a becky_radio.Radio object, or None
         self.open_knowledge = open_knowledge   # famous questions go to the model itself (see OPEN_PROMPT)
         self.wiki = wiki                 # a becky_wiki.Wiki object, or None (offline Wikipedia)
+        self.cross_check = False         # --wiki-cross-check: the model's own answer beside the main one
         self.warming = False             # True while the model is still being loaded at start-up
         self.model_lock = threading.Lock()   # one question at a time
         self.log_lock = threading.Lock()
 
     # -- Model server: Ollama /api/chat or an OpenAI-compatible /v1/chat/completions ---------------------
+    # Fields sent with each OpenAI-style request to turn thinking off (--openai-nothink). Qwen3.x on llama-server
+    # accepts these; other models may want e.g. {"reasoning_effort": "off"}.
+    openai_nothink = {"reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": False}}
+
     def _post_chat(self, messages, temperature, num_predict, timeout):
         """One chat request; returns {"message": {"content": ...}, "eval_count": ...} for either backend."""
         if self.backend == "openai":
@@ -568,8 +607,7 @@ class Becky:
             body = {"model": self.model, "stream": False, "temperature": temperature,
                     "max_tokens": num_predict, "messages": messages}
             if self.think is False:
-                body["reasoning_effort"] = "none"
-                body["chat_template_kwargs"] = {"enable_thinking": False}
+                body.update(json.loads(json.dumps(self.openai_nothink)))
             req = urllib.request.Request(base + "/chat/completions", data=json.dumps(body).encode("utf-8"),
                                          headers={"Content-Type": "application/json"}, method="POST")
             with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -616,6 +654,20 @@ class Becky:
         titles = parse_titles(content)
         print("[wiki] %r: the model proposes %r" % (question, titles), file=sys.stderr)
         return titles
+
+    def propose_answer(self, question, lock=True):
+        """--wiki-model-first / --wiki-cross-check: the model's short answer and the Wikipedia article that confirms it
+        (None, None = unsure). lock=False lets it run beside the main answer (llama-server has several slots)."""
+        msgs = [{"role": "user", "content": MODEL_FIRST_PROMPT % question}]
+        if lock:
+            with self.model_lock:
+                resp = self._post_chat(msgs, 0, 32, min(self.timeout, 15))
+        else:
+            resp = self._post_chat(msgs, 0, 32, min(self.timeout, 15))
+        content = (resp.get("message") or {}).get("content", "")
+        ans, title = parse_answer_title(content)
+        print("[wiki] %r: the model answers %r (article %r)" % (question, ans, title), file=sys.stderr)
+        return ans, title
 
     def choose_article(self, question, titles):
         """Wikipedia fallback: which of the full-text matches answers the question? -> index or None."""
@@ -723,7 +775,22 @@ class Becky:
         if wiki_hit:
             result["wiki"] = {"title": wiki_hit["title"], "topic": wiki_hit["topic"], "ms": wiki_hit["ms"],
                               "via": wiki_hit.get("via", "title")}
-            print("[wiki] %r -> article %r (%d ms, %s)" % (question, wiki_hit["title"], wiki_hit["ms"], wiki_hit.get("via", "title")), file=sys.stderr)
+            if wiki_hit.get("extra"):
+                result["wiki"]["extra"] = wiki_hit["extra"]
+            if wiki_hit.get("model_answer"):
+                result["wiki"]["model_answer"] = wiki_hit["model_answer"]
+            print("[wiki] %r -> article %r%s (%d ms, %s)" % (question, wiki_hit["title"],
+                  (" + %r" % wiki_hit["extra"]) if wiki_hit.get("extra") else "", wiki_hit["ms"], wiki_hit.get("via", "title")), file=sys.stderr)
+        # --wiki-cross-check: the model's own short answer is asked beside the main answer (not after it)
+        proposal, proposal_thread = {}, None
+        if self.cross_check and self.wiki is not None and not open_route and can_retry_open(question):
+            def _propose():
+                try:
+                    proposal["res"] = self.propose_answer(question, lock=False)
+                except Exception as exc:  # noqa
+                    print("[cross] proposal failed: %s: %s" % (type(exc).__name__, exc), file=sys.stderr)
+            proposal_thread = threading.Thread(target=_propose, daemon=True)
+            proposal_thread.start()
         try:
             with self.model_lock:
                 t1 = time.time()
@@ -731,6 +798,35 @@ class Becky:
                 model_ms = int((time.time() - t1) * 1000)
             raw = (resp.get("message") or {}).get("content", "")
             answer, actions = guard_answer(question, facts_text, raw, wiki=bool(wiki_hit), open_=open_route)
+            if proposal_thread is not None:
+                proposal_thread.join(timeout=15)
+                p_ans, p_title = proposal.get("res") or (None, None)
+                if p_ans and becky_wiki.answers_agree(answer, p_ans):
+                    actions = actions + ["cross_agree"]
+                elif p_ans:
+                    t3 = time.time()
+                    hit2 = self.wiki.extend_with_answer(question, wiki_hit, p_ans, p_title, first=True)
+                    if hit2 is not None and (hit2.get("extra") or hit2.get("via") == "model"):
+                        # Becky's article and the model disagreed and Wikipedia confirms the model's article: answer
+                        # from that confirming passage alone (two conflicting passages made the model give up)
+                        facts2 = "From Wikipedia: " + (hit2.get("extra_passage") or hit2["passage"])
+                        with self.model_lock:
+                            resp2 = self.call_model((question + " " + facts2).strip())
+                        raw2 = (resp2.get("message") or {}).get("content", "")
+                        answer2, actions2 = guard_answer(question, facts2, raw2, wiki=True, open_=False)
+                        model_ms += int((time.time() - t3) * 1000)
+                        print("[cross] %r: Becky said %r, the model %r; with %r added: %r" % (
+                            question, answer, p_ans, hit2.get("extra") or hit2["title"], answer2), file=sys.stderr)
+                        if answer2 == REFUSAL:
+                            actions = actions + ["cross_refused"]
+                        else:
+                            answer, raw, resp, facts_text, wiki_hit = answer2, raw2, resp2, facts2, hit2
+                            actions = actions + ["cross_resolved"] + actions2
+                            result["facts"] = facts2
+                            result["wiki"] = {"title": hit2["title"], "topic": hit2["topic"], "ms": hit2.get("ms", 0),
+                                              "via": hit2.get("via"), "extra": hit2.get("extra"), "model_answer": p_ans}
+                    else:
+                        actions = actions + ["cross_unconfirmed"]
             if answer == REFUSAL and wiki_hit and self.open_knowledge and not open_route and can_retry_open(question):
                 # the article did not answer it (currency, language, a wrong article ...): ask the model without it
                 t2 = time.time()
@@ -899,6 +995,10 @@ def main():
     ap.add_argument("--backend", choices=("ollama", "openai"), default="ollama",
                     help="model server API: ollama (/api/chat) or openai (/v1/chat/completions, e.g. llama-server)")
     ap.add_argument("--ollama", default=DEFAULT_OLLAMA)
+    ap.add_argument("--openai-nothink", default="", metavar="JSON",
+                    help='with --backend openai: JSON fields that turn thinking off, replacing the default '
+                         '{"reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": false}}; '
+                         'for Qwen4 try \'{"reasoning_effort": "off"}\'')
     ap.add_argument("--prompt-file", default="", help="use this system prompt instead of the built-in v4 (a new 1000-question test run is required after any prompt change)")
     ap.add_argument("--temperature", type=float, default=0.0,
                     help="sampling temperature (0.0 since prompt v4; the 1000-question runs 1-2 used the old default 0.3)")
@@ -920,10 +1020,18 @@ def main():
                     help="model-proposed article title when no article title matches (default: off; the model answers open questions itself)")
     ap.add_argument("--no-open", action="store_true",
                     help="do not let the model answer famous general-knowledge questions from its own knowledge")
+    ap.add_argument("--wiki-model-first", action="store_true",
+                    help="ask the model for its answer and confirming article; when Wikipedia confirms it, add that "
+                         "article's passage to the normal one (default: off)")
+    ap.add_argument("--wiki-cross-check", action="store_true",
+                    help="ask the model for its own short answer beside the main answer; if they disagree and Wikipedia "
+                         "confirms the model's article, answer again with that passage added (default: off)")
     ap.add_argument("--wiki-fulltext", action="store_true",
                     help="also try a full-text search with a model choice when nothing else matched (default: off, weak results)")
     ap.add_argument("--wiki-chars", type=int, default=220,
                     help="longest Wikipedia passage given to the model (each extra token costs about 35 ms)")
+    ap.add_argument("--wiki-slack", type=float, default=1.3,
+                    help="a Wikipedia sentence that ends within this factor of --wiki-chars is kept whole instead of cut (1.0 = hard cap)")
     ap.add_argument("--home-country", default=None, metavar="CC",
                     help="two-letter country code of this place (DE) for choosing nearby radio stations; default: looked up from the public IP")
     ap.add_argument("--home-latlon", default=None, metavar="LAT,LON",
@@ -954,7 +1062,7 @@ def main():
             print("note: becky_wiki.py not found next to the server - Wikipedia is off")
         else:
             try:
-                wiki = becky_wiki.Wiki(becky_wiki.ZimBackend(os.path.expanduser(args.zim)), max_chars=args.wiki_chars, short_chars=args.wiki_short_chars)
+                wiki = becky_wiki.Wiki(becky_wiki.ZimBackend(os.path.expanduser(args.zim)), max_chars=args.wiki_chars, short_chars=args.wiki_short_chars, slack=args.wiki_slack)
                 prompt = prompt + WIKI_PROMPT_ADDENDUM
                 print("Wikipedia is on: %s" % args.zim)
             except Exception as exc:
@@ -973,8 +1081,15 @@ def main():
                   open_knowledge=not args.no_open, backend=args.backend,
                   radio=(becky_radio.Radio(gain=args.radio_gain, **radio_location_args(args))
                          if (becky_radio is not None and not args.no_radio) else None))
+    if args.openai_nothink:
+        becky.openai_nothink = json.loads(args.openai_nothink)
     if wiki is not None and args.wiki_propose:
         wiki.proposer = becky.propose_article
+    if wiki is not None and args.wiki_model_first:
+        wiki.answerer = becky.propose_answer
+        wiki.answer_ok = can_retry_open
+    if wiki is not None and args.wiki_cross_check:
+        becky.cross_check = True
     if wiki is not None and args.wiki_fulltext:
         wiki.chooser = becky.choose_article
     httpd = serve(becky, args.host, args.port)
