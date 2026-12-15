@@ -9,6 +9,8 @@ QUANT=${QUANT:-UD-Q4_K_XL}
 GGUF=${GGUF:-$(ls "$HOME"/gguf/qwen4/"$QUANT"/*-00001-of-*.gguf 2>/dev/null | head -1)}
 PORT=${PORT:-8080}
 CTX=${CTX:-4096}
+NP=${NP:-1}     # parallel slots; Becky's cross-check asks two at once and each prompt type keeps its own cache:
+                # NP=3 CTX=6144 like Gemma (2048 per slot). More slots need more GPU memory: raise NCMOE then.
 THREADS=${THREADS:-$(lscpu -p=core | grep -v '^#' | sort -u | wc -l)}
 case "${SPEC:-plain}" in
   plain) SPECARGS="" ;;
@@ -27,7 +29,7 @@ if curl -s --max-time 3 http://127.0.0.1:11434/api/ps | grep -q '"name"'; then
   echo "Ollama still has a model loaded. Run: sudo systemctl stop becky-server ; ollama stop q36-xl"; exit 1
 fi
 free -g | head -2
-echo "llama-server Qwen4 ($QUANT, ${SPEC:-plain}) on 0.0.0.0:$PORT, threads $THREADS, ctx $CTX, GPU: ${GPUARGS:-off}. Ctrl-C to stop."
+echo "llama-server Qwen4 ($QUANT, ${SPEC:-plain}) on 0.0.0.0:$PORT, threads $THREADS, ctx $CTX, slots $NP, GPU: ${GPUARGS:-off}. Ctrl-C to stop."
 exec "$LLAMA_DIR/build/bin/llama-server" -m "$GGUF" --host 0.0.0.0 --port "$PORT" \
-  -c "$CTX" -np 1 -t "$THREADS" --jinja --reasoning off \
+  -c "$CTX" -np "$NP" -t "$THREADS" --jinja --reasoning off \
   --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU $GPUARGS $SPECARGS

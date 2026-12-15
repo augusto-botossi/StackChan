@@ -792,5 +792,154 @@ class LeadRuleTests(unittest.TestCase):
                                  "Thomas Edison", "Thomas Edison", first=True)
         self.assertIn("light bulb", r["extra_passage"])
 
+
+def _town(name, rows):
+    cells = "".join(("<tr><th>%s</th><td>%s</td></tr>" % r) if r[1] else ("<tr><th colspan='2'>%s</th></tr>" % r[0])
+                    for r in rows)          # a row without a value is a section header, as in real infoboxes
+    return ("<html><body><table class='infobox'>%s</table><p>%s is a town in the Hochtaunuskreis district of Hesse, "
+            "Germany, north of Frankfurt.</p></body></html>" % (cells, name))
+
+
+class OfficeHolderTests(unittest.TestCase):
+    """2026-12-15: current office holders only from the infobox, in a sentence built by code with source and date."""
+    GOV = [("Government", ""), ("\u2022 Mayor", "Lars Keitel"), ("Area", ""), ("\u2022 Total", "29 km2")]
+
+    def backend(self):
+        return FakeBackend({
+            "Friedrichsdorf": _town("Friedrichsdorf", self.GOV),
+            "Hanau": _town("Hanau", [("Government", ""), ("\u2022 Lord mayor", "Claus Kaminsky (SPD)")]),
+            "Oberursel (Taunus)": _town("Oberursel", [("Government", ""), ("\u2022 Mayor", "Antje Runge")]),
+            "Bad Schwalbach": _town("Bad Schwalbach", [("Government", ""), ("\u2022 Mayor", "Somebody Else")]),
+            "Weilrod": _town("Weilrod", [("Area", "60 km2")]),
+            "Sweden": _town("Sweden", [("Monarch", "Carl XVI Gustaf"), ("Prime Minister", "Ulf Kristersson"),
+                                       ("Deputy Prime Minister", "Someone")]),
+        }, {"oberursel": ["Oberursel (Taunus)"], "schwalbach": ["Bad Schwalbach"]})
+
+    def wiki(self):
+        w = bw.Wiki(self.backend())
+        w.asof = "June 2026"
+        return w
+
+    def test_question_detection(self):
+        for q, want in [("Who is the mayor of Friedrichsdorf?", ("mayor", "friedrichsdorf")),
+                        ("Becky, who's the current mayor of Bad Homburg?", ("mayor", "bad homburg")),
+                        ("Do you know who is the prime minister of Sweden?", ("prime minister", "sweden")),
+                        ("Who is the lord mayor of Hanau right now?", ("lord mayor", "hanau")),
+                        ("Who is the mayor in Karben?", ("mayor", "karben"))]:
+            with self.subTest(q=q):
+                self.assertEqual(bw.office_question(q), want)
+        for q in ["Who was the first president of the United States?", "Who is the mayor?", "Who is Lars Keitel?",
+                  "Who is the mayor here?", "What does a mayor do?"]:
+            with self.subTest(q=q):
+                self.assertIsNone(bw.office_question(q))
+
+    def test_sentence_from_the_infobox(self):
+        hit = self.wiki().office_holder("mayor", "friedrichsdorf")
+        self.assertEqual(bw.office_sentence(hit),
+                         "According to Wikipedia, as of June 2026, the mayor of Friedrichsdorf is Lars Keitel.")
+
+    def test_lord_mayor_and_party_dropped(self):
+        hit = self.wiki().office_holder("mayor", "hanau")
+        self.assertEqual((hit["office"], hit["name"]), ("lord mayor", "Claus Kaminsky"))
+
+    def test_qualifier_dropped_from_the_place(self):
+        hit = self.wiki().office_holder("mayor", "oberursel")
+        self.assertEqual(hit["place"], "Oberursel")
+        self.assertEqual(hit["title"], "Oberursel (Taunus)")
+
+    def test_look_alike_article_is_not_trusted(self):
+        self.assertIsNone(self.wiki().office_holder("mayor", "schwalbach"))     # 'Bad Schwalbach' is another town
+
+    def test_no_line_no_answer(self):
+        self.assertIsNone(self.wiki().office_holder("mayor", "weilrod"))
+        self.assertIsNone(self.wiki().office_holder("mayor", "atlantis"))
+
+    def test_country_offices_and_no_deputy(self):
+        w = self.wiki()
+        self.assertEqual(w.office_holder("prime minister", "sweden")["name"], "Ulf Kristersson")
+        self.assertEqual(w.office_holder("king", "sweden")["name"], "Carl XVI Gustaf")
+        self.assertIsNone(w.office_holder("president", "sweden"))
+
+    def test_without_a_date(self):
+        hit = bw.Wiki(self.backend()).office_holder("mayor", "friedrichsdorf")
+        self.assertEqual(bw.office_sentence(hit), "According to Wikipedia, the mayor of Friedrichsdorf is Lars Keitel.")
+
+    def test_zim_month(self):
+        self.assertEqual(bw.zim_month("/home/x/zim/wikipedia_en_all_nopic_2026-06.zim"), "June 2026")
+        self.assertIsNone(bw.zim_month("wikipedia.zim"))
+
+
+class HomeRegionTests(unittest.TestCase):
+    """2026-12-15: place questions prefer the home region ('Friedberg' -> 'Friedberg, Hesse', not Bavaria)."""
+
+    def backend(self):
+        return FakeBackend({
+            "Friedberg, Bavaria": _town("Friedberg", [("Government", ""), ("\u2022 Mayor", "Roland Eichmann"),
+                                                      ("Population", ""), ("\u2022 Total", "29,000")]),
+            "Friedberg, Hesse": _town("Friedberg", [("Government", ""), ("\u2022 Mayor", "Kjetil Dahlhaus"),
+                                                    ("Population", ""), ("\u2022 Total", "29,500")]),
+            "Steinbach (Taunus)": _town("Steinbach", [("Government", ""), ("\u2022 Mayor", "Steffen Bonk")]),
+            "Schwalbach am Taunus": _town("Schwalbach", [("Government", ""), ("\u2022 Mayor", "Alexander Immisch")]),
+            "Bad Schwalbach": _town("Bad Schwalbach", [("Government", ""), ("\u2022 Mayor", "Somebody Else")]),
+            "Germany": _town("Germany", [("Capital", "Berlin")]),
+        }, {"friedberg": ["Friedberg, Bavaria"], "schwalbach": ["Bad Schwalbach"]})
+
+    def wiki(self, regions=("Hesse", "Taunus")):
+        return bw.Wiki(self.backend(), home_regions=list(regions))
+
+    def test_office_prefers_the_home_region(self):
+        w = self.wiki()
+        self.assertEqual(w.office_holder("mayor", "friedberg")["name"], "Kjetil Dahlhaus")
+        self.assertEqual(w.office_holder("mayor", "friedberg")["place"], "Friedberg, Hesse")
+        self.assertEqual(w.office_holder("mayor", "steinbach")["name"], "Steffen Bonk")
+        self.assertEqual(w.office_holder("mayor", "schwalbach")["name"], "Alexander Immisch")
+
+    def test_without_home_regions_the_old_route(self):
+        w = self.wiki(())
+        self.assertEqual(w.office_holder("mayor", "friedberg")["name"], "Roland Eichmann")
+        self.assertIsNone(w.office_holder("mayor", "schwalbach"))
+
+    def test_population_uses_the_home_region(self):
+        r = self.wiki().lookup("How many people live in Friedberg?")
+        self.assertEqual(r["title"], "Friedberg, Hesse")
+        self.assertIn("29,500", r["passage"])
+
+    def test_other_questions_are_not_affected(self):
+        r = self.wiki().lookup("Tell me about Friedberg")
+        self.assertEqual(r["title"], "Friedberg, Bavaria")       # only place questions are made local
+
+
+class PopulationTests(unittest.TestCase):
+    """2026-12-15: populations from the infobox in a code-built, dated sentence (Hanau's lead mentions 'population'
+    in a 1945 air-raid sentence)."""
+    HANAU = ("<html><body><table class='infobox'><tr><th colspan='2'>Population</th></tr>"
+             "<tr><th>\u2022 Total</th><td>97,956</td></tr><tr><th>\u2022 Density</th><td>1,281/km2</td></tr></table>"
+             "<p>Hanau is a town in the Main-Kinzig-Kreis, in Hesse, Germany.</p>"
+             "<p>A British air raid in 1945 created a firestorm, killing a sixth of the remaining population and "
+             "destroying 98% of the old city.</p></body></html>")
+
+    def wiki(self):
+        w = bw.Wiki(FakeBackend({"Hanau": self.HANAU, "Weilrod": _town("Weilrod", [("Area", "60 km2")])}),
+                    home_regions=["Hesse"])
+        w.asof = "June 2026"
+        return w
+
+    def test_question(self):
+        self.assertEqual(bw.population_question("How many people live in Hanau?"), "hanau")
+        self.assertEqual(bw.population_question("What is the population of Hanau?"), "hanau")
+        self.assertIsNone(bw.population_question("Who is the mayor of Hanau?"))
+
+    def test_infobox_not_the_air_raid(self):
+        hit = self.wiki().population("hanau")
+        self.assertEqual(bw.population_sentence(hit),
+                         "According to Wikipedia, as of June 2026, Hanau has 97,956 inhabitants.")
+
+    def test_never_the_density(self):
+        self.assertIsNone(bw.infobox_population(["Population - Density: 1,281/km squared."]))
+        self.assertEqual(bw.infobox_population(["Population - October 2025 estimate: 10,610,485."]), "10,610,485")
+
+    def test_no_figure_no_hit(self):
+        self.assertIsNone(self.wiki().population("weilrod"))
+
 if __name__ == "__main__":
     unittest.main()

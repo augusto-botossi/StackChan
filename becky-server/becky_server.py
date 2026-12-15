@@ -742,6 +742,49 @@ class Becky:
                 self.write_log(result)
                 return result
 
+        # current office holders (mayor, president ...): ONLY from the article's infobox, in a sentence built by code
+        # with the source and the snapshot date; the model never names one (its guesses were wrong). No line -> refusal.
+        office = becky_wiki.office_question(question) if (becky_wiki is not None and self.wiki is not None) else None
+        if office:
+            hit = None
+            t1 = time.time()
+            try:
+                if hasattr(self.wiki, "office_holder"):
+                    hit = self.wiki.office_holder(*office)
+            except Exception as exc:
+                print("[office] error: %s: %s" % (type(exc).__name__, exc), file=sys.stderr)
+            text = becky_wiki.office_sentence(hit) if hit else REFUSAL
+            result = {"ok": True, "question": question, "facts": "", "model": None,
+                      "skill": "office", "answer": text, "raw": "", "guard": [] if hit else ["office_unknown"],
+                      "ms": {"total": int((time.time() - t0) * 1000)}}
+            if hit:
+                result["wiki"] = {"title": hit["title"], "topic": office[1], "ms": int((time.time() - t1) * 1000),
+                                  "via": "infobox"}
+            print("[office] %r -> %s" % (question, ("%s: %s" % (hit["title"], hit["name"])) if hit else "no infobox line"),
+                  file=sys.stderr)
+            self.write_log(result)
+            return result
+
+        # populations: the infobox figure in a sentence built by code (the lead can hold a wrong 'population' sentence,
+        # e.g. Hanau's 1945 air raid). No infobox figure -> the normal Wikipedia route below.
+        pop_place = becky_wiki.population_question(question) if (becky_wiki is not None and self.wiki is not None) else None
+        if pop_place and hasattr(self.wiki, "population"):
+            t1 = time.time()
+            try:
+                phit = self.wiki.population(pop_place)
+            except Exception as exc:
+                phit = None
+                print("[population] error: %s: %s" % (type(exc).__name__, exc), file=sys.stderr)
+            if phit:
+                result = {"ok": True, "question": question, "facts": "", "model": None,
+                          "skill": "population", "answer": becky_wiki.population_sentence(phit), "raw": "", "guard": [],
+                          "wiki": {"title": phit["title"], "topic": pop_place, "ms": int((time.time() - t1) * 1000),
+                                   "via": "infobox"},
+                          "ms": {"total": int((time.time() - t0) * 1000)}}
+                print("[population] %r -> %s: %s" % (question, phit["title"], phit["number"]), file=sys.stderr)
+                self.write_log(result)
+                return result
+
         # right after boot the model may still be loading (about a minute): do not make the
         # device wait for the 30 s timeout, say so at once
         if self.warming:
@@ -1030,6 +1073,9 @@ def main():
                     help="also try a full-text search with a model choice when nothing else matched (default: off, weak results)")
     ap.add_argument("--wiki-chars", type=int, default=220,
                     help="longest Wikipedia passage given to the model (each extra token costs about 35 ms)")
+    ap.add_argument("--home-region", default="Hesse,Taunus",
+                    help="for place questions (mayor, population) try '<place>, <region>', '<place> (<region>)', "
+                         "'<place> am/im <region>' first: 'Friedberg' -> 'Friedberg, Hesse'. '' = off")
     ap.add_argument("--wiki-slack", type=float, default=1.3,
                     help="a Wikipedia sentence that ends within this factor of --wiki-chars is kept whole instead of cut (1.0 = hard cap)")
     ap.add_argument("--home-country", default=None, metavar="CC",
@@ -1063,8 +1109,10 @@ def main():
         else:
             try:
                 wiki = becky_wiki.Wiki(becky_wiki.ZimBackend(os.path.expanduser(args.zim)), max_chars=args.wiki_chars, short_chars=args.wiki_short_chars, slack=args.wiki_slack)
+                wiki.asof = becky_wiki.zim_month(args.zim)     # 'June 2026': the date office-holder answers give
+                wiki.home_regions = [r.strip() for r in (args.home_region or "").split(",") if r.strip()]
                 prompt = prompt + WIKI_PROMPT_ADDENDUM
-                print("Wikipedia is on: %s" % args.zim)
+                print("Wikipedia is on: %s (snapshot %s)" % (args.zim, wiki.asof or "date unknown"))
             except Exception as exc:
                 print("note: Wikipedia is off (%s: %s)" % (type(exc).__name__, exc))
 

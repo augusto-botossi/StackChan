@@ -805,5 +805,63 @@ class CrossCheckTests(unittest.TestCase):
             b.ask({"question": q, "facts": FACTS})
             self.assertEqual(b.proposals, [], q)
 
+
+class _OfficeWiki(FakeWiki):
+    def __init__(self, hit):
+        super().__init__(None)
+        self.office_hit, self.asked = hit, []
+
+    def office_holder(self, office, place):
+        self.asked.append((office, place))
+        return self.office_hit
+
+
+class OfficeTests(unittest.TestCase):
+    """Office holders: code answers from the infobox, the model is never asked (port 9 is closed on purpose)."""
+
+    def becky(self, wiki):
+        return bs.Becky("test-model", "http://127.0.0.1:9", bs.SYSTEM_PROMPT + bs.WIKI_PROMPT_ADDENDUM, timeout=1,
+                        wiki=wiki, open_knowledge=True)
+
+    def test_answer_from_the_infobox(self):
+        w = _OfficeWiki({"office": "mayor", "place": "Friedrichsdorf", "name": "Lars Keitel",
+                         "title": "Friedrichsdorf", "asof": "June 2026"})
+        out = self.becky(w).ask({"question": "Becky, who is the mayor of Friedrichsdorf?", "facts": FACTS})
+        self.assertEqual(out["answer"], "According to Wikipedia, as of June 2026, the mayor of Friedrichsdorf is Lars Keitel.")
+        self.assertEqual(out["skill"], "office")
+        self.assertEqual(out["wiki"]["title"], "Friedrichsdorf")
+        self.assertEqual(w.asked, [("mayor", "friedrichsdorf")])
+
+    def test_no_line_is_a_refusal_without_the_model(self):
+        out = self.becky(_OfficeWiki(None)).ask({"question": "Who is the mayor of Weilrod?", "facts": FACTS})
+        self.assertEqual(out["answer"], bs.REFUSAL)
+        self.assertIn("office_unknown", out["guard"])
+
+    def test_history_question_is_not_an_office_question(self):
+        w = _OfficeWiki(None)
+        self.becky(w).ask({"question": "Who was the first president of the United States?", "facts": FACTS})
+        self.assertEqual(w.asked, [])
+
+
+class _PopWiki(FakeWiki):
+    def __init__(self, hit):
+        super().__init__(None)
+        self.pop_hit = hit
+
+    def population(self, place):
+        return self.pop_hit
+
+
+class PopulationServerTests(unittest.TestCase):
+    def becky(self, wiki):
+        return bs.Becky("test-model", "http://127.0.0.1:9", bs.SYSTEM_PROMPT + bs.WIKI_PROMPT_ADDENDUM, timeout=1,
+                        wiki=wiki, open_knowledge=True)
+
+    def test_population_from_the_infobox_without_the_model(self):
+        w = _PopWiki({"place": "Hanau", "number": "97,956", "title": "Hanau", "asof": "June 2026"})
+        out = self.becky(w).ask({"question": "How many people live in Hanau?", "facts": FACTS})
+        self.assertEqual(out["answer"], "According to Wikipedia, as of June 2026, Hanau has 97,956 inhabitants.")
+        self.assertEqual(out["skill"], "population")
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

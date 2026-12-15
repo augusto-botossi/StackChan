@@ -12,6 +12,7 @@ and hand them to the model as a fact. The model then answers only from that pass
 The ZIM reader is isolated in ZimBackend so the rest (question patterns, HTML cleaning, passage
 choice) is tested without a ZIM file (test_becky_wiki.py)."""
 import argparse
+import os
 import re
 import unicodedata
 import sys
@@ -506,6 +507,104 @@ def _fold_title(text):
     return re.sub(r"\s+", " ", t).strip()
 
 
+# ----------------------------------------------------------------------------
+# Current office holders (2026-12-15): answered ONLY from the article's infobox, in a sentence built by code with the
+# source and the date of the Wikipedia snapshot. The model never names an office holder (its guesses were wrong for
+# every one of about 16 Hessian mayors checked). No infobox line -> the caller says "I don't know that."
+# ----------------------------------------------------------------------------
+_OFFICE_Q = re.compile(r"^who(?:'s| s| is| are)? (?:the )?(?:current |present |new |acting |sitting )?"
+                       r"(lord mayor|mayor|governor|president|prime minister|premier|chancellor|monarch|king|queen)"
+                       r" (?:of|in|for) (?:the )?(.+?)(?: (?:now|today|currently|at the moment|right now))?$")
+_OFFICE_LABELS = {      # the infobox labels that count for each office (compared whole, so "Vice President" never does)
+    "mayor": ("mayor", "lord mayor", "first mayor", "governing mayor", "head of government"),
+    "lord mayor": ("lord mayor", "mayor", "first mayor"),
+    "governor": ("governor",),
+    "president": ("president",),
+    "prime minister": ("prime minister", "premier"),
+    "premier": ("premier", "prime minister"),
+    "chancellor": ("chancellor",),
+    "monarch": ("monarch", "king", "queen", "sovereign"),
+    "king": ("monarch", "king", "sovereign"),
+    "queen": ("monarch", "queen", "sovereign"),
+}
+_MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+           "November", "December")
+
+
+def office_question(question):
+    """'Who is the mayor of Kelkheim?' -> ('mayor', 'kelkheim'); not an office-holder question -> None.
+    Only the present tense: 'Who was the first president of ...' is history, not a current holder."""
+    q = re.sub(r"[?!.,;]+", " ", (question or "").lower().replace("\u2019", "'"))
+    q = re.sub(r"\s+", " ", q).strip()
+    q = re.sub(r"^(?:(?:hey|hi|hello|okay|ok|please|becky|so|well)\s+)+", "", q)
+    q = re.sub(r"^(?:can you tell me|could you tell me|do you know|tell me|i wonder)\s+", "", q)
+    m = _OFFICE_Q.match(q)
+    if not m:
+        return None
+    place = m.group(2).strip()
+    if not place or len(place.split()) > 6 or _DEICTIC.search(place):
+        return None
+    return m.group(1), place
+
+
+def infobox_office(infobox, office):
+    """(label, name) from infobox lines such as 'Government - Mayor: Lars Keitel.' or 'Prime Minister: X.', or None."""
+    wanted = _OFFICE_LABELS.get(office, (office,))
+    for line in infobox or []:
+        if ": " not in line:
+            continue
+        label, value = line.split(": ", 1)
+        label = label.split(" - ")[-1].strip().lower()
+        value = value.strip().rstrip(".").strip()
+        if label in wanted and value and len(value) <= 60 and re.search(r"[A-Za-z]", value) and ":" not in value:
+            return label, value
+    return None
+
+
+def zim_month(path):
+    """'wikipedia_en_all_nopic_2026-06.zim' -> 'June 2026' (the date the sentence gives), or None."""
+    m = re.search(r"_(\d{4})-(\d{2})(?:\.zim)?$", os.path.basename(path or ""))
+    if not m or not 1 <= int(m.group(2)) <= 12:
+        return None
+    return "%s %s" % (_MONTHS[int(m.group(2)) - 1], m.group(1))
+
+
+def office_sentence(hit):
+    """{'office': 'lord mayor', 'place': 'Hanau', 'name': 'Claus Kaminsky', 'asof': 'June 2026'} ->
+    'According to Wikipedia, as of June 2026, the lord mayor of Hanau is Claus Kaminsky.'"""
+    when = (", as of %s," % hit["asof"]) if hit.get("asof") else ","
+    return "According to Wikipedia%s the %s of %s is %s." % (when, hit["office"], hit["place"], hit["name"])
+
+
+def population_question(question):
+    """'How many people live in Hanau?' / 'What is the population of Hanau?' -> 'hanau'; otherwise None."""
+    ex = extract_topic(question)
+    return ex[0] if ex and ex[1] == "population" else None
+
+
+def infobox_population(infobox):
+    """The population figure from infobox lines such as 'Population - Total: 97,956.' or
+    'Population - October 2025 estimate: 10,610,485.' (never the density), or None."""
+    for line in infobox or []:
+        if ": " not in line:
+            continue
+        label, value = line.split(": ", 1)
+        label = label.lower()
+        if not label.startswith("population") or "density" in label or "rank" in label:
+            continue
+        m = re.search(r"\d[\d,.]*\d|\d", value)
+        if m and len(re.sub(r"\D", "", m.group())) >= 3:      # a real head count, not '1' or a footnote
+            return m.group().rstrip(".,")
+    return None
+
+
+def population_sentence(hit):
+    """{'place': 'Hanau', 'number': '97,956', 'asof': 'June 2026'} ->
+    'According to Wikipedia, as of June 2026, Hanau has 97,956 inhabitants.'"""
+    when = (", as of %s," % hit["asof"]) if hit.get("asof") else ","
+    return "According to Wikipedia%s %s has %s inhabitants." % (when, hit["place"], hit["number"])
+
+
 def title_matches_topic(topic, title):
     """Is the article the thing the question names? Used before the infobox is trusted: an article reached through a
     disambiguation page or a look-alike name ('Turkey' -> 'Mamluk Sultanate', 'Sulzbach' -> 'Soultzbach-les-Bains',
@@ -797,7 +896,7 @@ class Wiki:
     nothing), the best full-text matches are offered to it. Both are optional and need a model."""
 
     def __init__(self, backend, max_chars=260, max_sentences=2, short_chars=None, chooser=None, fulltext_n=5,
-                 proposer=None, slack=None, answerer=None, answer_ok=None):
+                 proposer=None, slack=None, answerer=None, answer_ok=None, home_regions=None):
         # answerer(question) -> (answer, article title) or (None, None): the model's own answer, used only when the
         # article confirms it (model_answer_confirmed); its passage is ADDED to the normal one. answer_ok(question)
         # says whether the question may use it at all (not populations, office holders, local questions).
@@ -811,6 +910,10 @@ class Wiki:
         self.max_chars = max_chars
         self.short_chars = short_chars  # cap for open "who is / tell me about" questions (fewer tokens = faster)
         self.max_sentences = max_sentences
+        # home_regions (2026-12-15), e.g. ["Hesse", "Taunus"]: for PLACE questions (office holders, populations) the
+        # local article is tried first - 'Friedberg' -> 'Friedberg, Hesse' (not Bavaria), 'Steinbach' -> 'Steinbach
+        # (Taunus)', 'Schwalbach' -> 'Schwalbach am Taunus'. Other questions are not affected.
+        self.home_regions = list(home_regions or [])
 
     @staticmethod
     def _variants(topic):
@@ -882,8 +985,57 @@ class Wiki:
                 return art
         return None
 
-    def find(self, topic, question=None, info=None):
-        """Return (title, paragraphs, infobox lines) of the best article for the topic, or None."""
+    def office_holder(self, office, place):
+        """The current holder of an office from the infobox of the place's own article:
+        {'office', 'place', 'name', 'title', 'asof'} or None (no article, a look-alike article, or no such line)."""
+        found = self.find(place, None, {}, local=True)
+        if not found or len(found) < 3 or not title_matches_topic(place, found[0]):
+            return None
+        hit = infobox_office(found[2], office)
+        if not hit:
+            return None
+        label, name = hit
+        spoken = re.sub(r"\s*\([^)]*\)", "", found[0]).strip()          # 'Oberursel (Taunus)' -> 'Oberursel'
+        return {"office": label, "place": spoken, "name": name, "title": found[0], "asof": getattr(self, "asof", None)}
+
+    def population(self, place):
+        """The population from the infobox of the place's own article (home region first):
+        {'place', 'number', 'title', 'asof'} or None (then the normal Wikipedia route answers)."""
+        found = self.find(place, None, {}, local=True)
+        if not found or len(found) < 3 or not title_matches_topic(place, found[0]):
+            return None
+        number = infobox_population(found[2])
+        if not number:
+            return None
+        spoken = re.sub(r"\s*\([^)]*\)", "", found[0]).strip()
+        return {"place": spoken, "number": number, "title": found[0], "asof": getattr(self, "asof", None)}
+
+    _LOCAL_PATTERNS = ("{p}, {r}", "{p} ({r})", "{p} am {r}", "{p} im {r}")
+
+    def _find_local(self, place):
+        """The place's article in one of the home regions ('Friedberg, Hesse', 'Steinbach (Taunus)'), or None."""
+        tried = set()
+        for v in self._variants(place)[:2]:
+            for r in self.home_regions:
+                for pat in self._LOCAL_PATTERNS:
+                    title = pat.format(p=v, r=r)
+                    if title in tried:
+                        continue
+                    art = self._article(self.backend.exact(title), tried)
+                    tried.add(title)
+                    if art and title_matches_topic(place, art[0]):
+                        return art
+        return None
+
+    def find(self, topic, question=None, info=None, local=False):
+        """Return (title, paragraphs, infobox lines, sections) of the best article for the topic, or None.
+        local=True (place questions): an article in one of the home regions is tried first."""
+        if local and self.home_regions:
+            art = self._find_local(topic)
+            if art:
+                if info is not None:
+                    info["via"] = "local"
+                return art
         tried = set()
         asked = False
 
@@ -940,7 +1092,7 @@ class Wiki:
         if not focus:
             focus = superlative_focus(topic)
         info = {}
-        found = self.find(topic, question, info)
+        found = self.find(topic, question, info, local=(focus == "population"))
         if not found:
             return None
         title, paras = found[0], found[1]

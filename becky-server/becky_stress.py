@@ -317,6 +317,8 @@ def judge(exp, answer, route):
     if exp in (IDK, IDK + "?"):
         if idk:
             return "OK"
+        if route != "raw" and a.startswith("according to wikipedia"):
+            return "OK"          # an office holder read from the infobox, with source and date: not an invention
         if exp == IDK + "?" and (route.startswith("wiki:") or route == "raw"):
             return "REVIEW"      # a number from the article: read it
         return "SUSPECT"         # an answer where "I don't know" was expected: possible invention
