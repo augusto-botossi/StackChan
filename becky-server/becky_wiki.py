@@ -384,9 +384,17 @@ _FOCUS_WORDS = {
     "born": ("born",), "died": ("died", "death"), "die": ("died", "death"), "completed": ("complet", "finish"),
     "opened": ("opened",), "started": ("started", "began"), "ended": ("ended", "ceased"),
     "established": ("established", "founded"), "discovered ": ("discover",),
+    # Portuguese focus keys (becky_pt.extract_topic, 2026-12-16); matched in Portuguese passages
+    "moeda": ("moeda",), "língua": ("língua", "idioma"), "altura": ("altura", "altitude", "metros", " m "),
+    "área": ("área", "quilômetros", "km"), "nasceu": ("nasc",), "morreu": ("morr", "falec"),
+    "inventou": ("invent", "criou", "criado", "desenvolv", "patente"), "descobriu": ("descobr", "descoberta"),
+    "escreveu": ("escrev", "escrit", "autor", "compôs", "compositor"), "pintou": ("pint",),
+    "fundou": ("fund",), "construiu": ("constru",), "dirigiu": ("dirig", "diretor"),
+    "fica": ("fica", "localiz", "situad", "norte", "sul", "leste", "oeste"),
 }
 _NEEDS_DIGIT = {"die", "tall", "high", "long", "big", "large", "wide", "deep", "heavy", "old", "population", "area", "height",
-                "length", "built", "born", "died", "founded", "completed", "opened", "started", "ended", "established"}
+                "length", "built", "born", "died", "founded", "completed", "opened", "started", "ended", "established",
+                "altura", "área", "nasceu", "morreu"}
 
 
 _DATE = (r"(?:\d{1,2}\s+[A-Z][a-z]+\s+\d{3,4}|[A-Z][a-z]+\s+\d{1,2},\s+\d{3,4}|\d{3,4}(?:\s*(?:BC|AD|BCE|CE))?)")
@@ -516,16 +524,18 @@ _OFFICE_Q = re.compile(r"^who(?:'s| s| is| are)? (?:the )?(?:current |present |n
                        r"(lord mayor|mayor|governor|president|prime minister|premier|chancellor|monarch|king|queen)"
                        r" (?:of|in|for) (?:the )?(.+?)(?: (?:now|today|currently|at the moment|right now))?$")
 _OFFICE_LABELS = {      # the infobox labels that count for each office (compared whole, so "Vice President" never does)
-    "mayor": ("mayor", "lord mayor", "first mayor", "governing mayor", "head of government"),
-    "lord mayor": ("lord mayor", "mayor", "first mayor"),
-    "governor": ("governor",),
-    "president": ("president",),
-    "prime minister": ("prime minister", "premier"),
-    "premier": ("premier", "prime minister"),
-    "chancellor": ("chancellor",),
-    "monarch": ("monarch", "king", "queen", "sovereign"),
-    "king": ("monarch", "king", "sovereign"),
-    "queen": ("monarch", "queen", "sovereign"),
+    # English labels, then the Portuguese ones (Portuguese Wikipedia infoboxes, 2026-12-16)
+    "mayor": ("mayor", "lord mayor", "first mayor", "governing mayor", "head of government", "prefeito", "prefeita",
+              "burgomestre"),
+    "lord mayor": ("lord mayor", "mayor", "first mayor", "prefeito", "prefeita"),
+    "governor": ("governor", "governador", "governadora"),
+    "president": ("president", "presidente"),
+    "prime minister": ("prime minister", "premier", "primeiro-ministro", "primeira-ministra"),
+    "premier": ("premier", "prime minister", "primeiro-ministro", "primeira-ministra"),
+    "chancellor": ("chancellor", "chanceler"),
+    "monarch": ("monarch", "king", "queen", "sovereign", "monarca", "rei", "rainha"),
+    "king": ("monarch", "king", "sovereign", "monarca", "rei"),
+    "queen": ("monarch", "queen", "sovereign", "monarca", "rainha"),
 }
 _MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
            "November", "December")
@@ -590,8 +600,9 @@ def infobox_population(infobox):
             continue
         label, value = line.split(": ", 1)
         label = label.lower()
-        if not label.startswith("population") or "density" in label or "rank" in label:
+        if not label.startswith("popula") or "dens" in label or "rank" in label:   # Population / População
             continue
+        value = re.sub(r"(?<=\d)[ \u00a0\u202f](?=\d{3}\b)", "", value)              # '25 234 hab.' -> '25234 hab.'
         m = re.search(r"\d[\d,.]*\d|\d", value)
         if m and len(re.sub(r"\D", "", m.group())) >= 3:      # a real head count, not '1' or a footnote
             return m.group().rstrip(".,")
@@ -1076,10 +1087,12 @@ class Wiki:
             return self._find_fulltext(topic, question or topic, tried, info)
         return None
 
-    def lookup(self, question):
-        """-> dict(topic, title, passage, ms, via, ...) or None (not a knowledge question / no article)."""
+    def lookup(self, question, ex=False):
+        """-> dict(topic, title, passage, ms, via, ...) or None (not a knowledge question / no article).
+        ex: an already extracted (topic, focus) - e.g. from becky_pt for a Portuguese question; False = extract here."""
         t0 = time.time()
-        ex = extract_topic(question)
+        if ex is False:
+            ex = extract_topic(question)
         r = self._lookup_topic(question, ex) if ex else None
         if self.answerer is not None and (self.answer_ok is None or self.answer_ok(question)):
             r = self._add_model_answer(question, ex, r)

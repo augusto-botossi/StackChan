@@ -49,6 +49,10 @@ try:
     import becky_wiki
 except ImportError:      # Wikipedia answers are off without becky_wiki.py
     becky_wiki = None
+try:
+    import becky_pt
+except ImportError:      # Portuguese is off without becky_pt.py (every question then takes the English path)
+    becky_pt = None
 
 # ----------------------------------------------------------------------------
 # Settings
@@ -367,10 +371,11 @@ def wanted_topics(question):
     return [t for t in FACT_ORDER if t in topics]
 
 
-def build_facts(question, facts):
-    """Return the fact sentences (a string) for the topics the question asks about."""
+def build_facts(question, facts, topics=None):
+    """Return the fact sentences (a string) for the topics the question asks about (topics: already chosen, e.g. by
+    becky_pt.fact_topics for a Portuguese question; None = from the English patterns)."""
     sentences = []
-    for topic in wanted_topics(question):
+    for topic in (wanted_topics(question) if topics is None else topics):
         s = None
         if topic == "town" and facts.get("town"):
             where = facts["town"]
@@ -403,6 +408,11 @@ def build_facts(question, facts):
 # ----------------------------------------------------------------------------
 _EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200D]")
 _REFUSAL_SENTENCE = re.compile(r"^\s*i don['\u2019]t know\b[^.!?]*[.!?]?\s*$", re.I)
+_REFUSAL_SENTENCE_PT = re.compile(r"^\s*(?:eu )?n[ãa]o sei\b[^.!?]*[.!?]?\s*$", re.I)
+# capitalized Portuguese words that start sentences or are common (the invented-name check skips them)
+STOP_WORDS_PT = set("""o a os as um uma uns umas em no na nos nas de do da dos das e é foi são era sim não ele ela eles elas
+eu nós você segundo isso este esta esse essa aqui agora hoje bom boa olá oi obrigado obrigada claro também mas ou se que
+qual quem quando onde como por para com sem sobre entre ainda já muito muita depois antes ao aos às pelo pela seu sua""".split())
 # The model talks about the Wikipedia passage instead of answering ("The text cuts off there, so I don't know...",
 # seen once with Qwen4 on 2026-12-10). Treated as a refusal, so the model-only retry gets a chance.
 _META_COMMENT = re.compile(r"\b(?:the|this|that) (?:text|passage|excerpt|snippet|article|provided (?:text|information)|"
@@ -423,11 +433,18 @@ def _shares_stem(word, context):
     return any(cw.startswith(stem) for cw in re.findall(r"[a-z]+", context))
 
 
-def guard_answer(question, facts_text, raw, wiki=False, open_=False):
+def guard_answer(question, facts_text, raw, wiki=False, open_=False, lang="en"):
     """Clean the model's answer. Returns (final_answer, list_of_actions).
     wiki=True (the facts are a Wikipedia passage): numbers may differ in thousands commas, and a name
-    that shares a stem with a word of the passage (Brazilian/Brazil) is accepted."""
+    that shares a stem with a word of the passage (Brazilian/Brazil) is accepted.
+    lang="pt": "Não sei" is a refusal (returned as REFUSAL; the caller says "Não sei."), numbers are compared by their
+    digits only (2.995,3 = 2,995.3) and names without accents and by a 4-letter stem (Camberra / Canberra no, but
+    Austrália / Australia yes)."""
     actions = []
+    pt = lang == "pt"
+
+    def refusal(sentence):
+        return bool(_REFUSAL_SENTENCE.match(sentence) or (pt and _REFUSAL_SENTENCE_PT.match(sentence)))
     text = raw or ""
 
     # think tags, emoji, markdown, typographic quotes
@@ -454,15 +471,15 @@ def guard_answer(question, facts_text, raw, wiki=False, open_=False):
 
     # a refusal sentence next to real content: drop the refusal sentence
     sentences = split_sentences(text)
-    if len(sentences) > 1 and any(_REFUSAL_SENTENCE.match(s) for s in sentences):
-        kept = [s for s in sentences if not _REFUSAL_SENTENCE.match(s)]
+    if len(sentences) > 1 and any(refusal(s) for s in sentences):
+        kept = [s for s in sentences if not refusal(s)]
         if kept:
             text = " ".join(kept)
             actions.append("removed_stray_refusal")
             sentences = kept
 
     # a lone refusal is normalized to the exact phrase
-    if len(sentences) == 1 and _REFUSAL_SENTENCE.match(sentences[0]):
+    if len(sentences) == 1 and refusal(sentences[0]):
         return REFUSAL, actions
 
     # a comment about the passage is not an answer
@@ -470,17 +487,30 @@ def guard_answer(question, facts_text, raw, wiki=False, open_=False):
         return REFUSAL, actions + ["meta_comment"]
 
     context = (question + " " + facts_text).lower()
+    if pt:
+        context = becky_pt.fold(context)
 
     # numbers that were not supplied (open answers come from the model's own knowledge: nothing to check against)
     if not open_ and not re.search(NUMBER_OK_PATTERN, question, re.I):
         plain = context.replace(",", "") if wiki else ""
-        for m in re.finditer(r"\d+(?:[.,]\d+)?", text):
+        digits = re.sub(r"(?<=\d)[.,\s](?=\d)", "", context) if pt else ""
+        for m in re.finditer(r"\d+(?:[.,]\d+)*", text) if pt else re.finditer(r"\d+(?:[.,]\d+)?", text):
+            if pt:
+                if re.sub(r"\D", "", m.group(0)) not in digits:
+                    return REFUSAL, actions + ["invented_number(%s)" % m.group(0)]
+                continue
             if m.group(0).lower() not in context and not (wiki and m.group(0).replace(",", "") in plain):
                 return REFUSAL, actions + ["invented_number(%s)" % m.group(0)]
 
     # capitalized names that were not supplied
     for m in ([] if open_ else re.finditer(r"\b[A-Z\u00c4\u00d6\u00dc][A-Za-z\u00c4\u00d6\u00dc\u00e4\u00f6\u00fc\u00df\-]+", text)):
         w = m.group(0)
+        if pt:
+            fw = becky_pt.fold(w)
+            if fw in context or w.lower() in STOP_WORDS_PT or fw in STOP_WORDS_PT or \
+                    (len(fw) >= 4 and any(cw.startswith(fw[:4]) for cw in re.findall(r"[a-z]+", context))):
+                continue
+            return REFUSAL, actions + ["invented_name(%s)" % w]
         if w.lower() in context or w.lower() in STOP_WORDS:
             continue
         if wiki and _shares_stem(w.lower(), context):
@@ -576,7 +606,7 @@ def parse_choice(text):
 class Becky:
     def __init__(self, model, ollama_url, system_prompt, temperature=0.0, num_predict=45,
                  timeout=30, think=None, log_path=None, tasks=None, radio=None, wiki=None, open_knowledge=False,
-                 backend="ollama"):
+                 backend="ollama", wiki_pt=None):
         self.model = model
         self.ollama_url = ollama_url.rstrip("/")
         self.backend = backend           # "ollama" (/api/chat) or "openai" (/v1/chat/completions, e.g. llama-server)
@@ -590,6 +620,7 @@ class Becky:
         self.radio = radio               # a becky_radio.Radio object, or None
         self.open_knowledge = open_knowledge   # famous questions go to the model itself (see OPEN_PROMPT)
         self.wiki = wiki                 # a becky_wiki.Wiki object, or None (offline Wikipedia)
+        self.wiki_pt = wiki_pt           # the Portuguese Wikipedia (becky_wiki.Wiki), or None
         self.cross_check = False         # --wiki-cross-check: the model's own answer beside the main one
         self.warming = False             # True while the model is still being loaded at start-up
         self.model_lock = threading.Lock()   # one question at a time
@@ -699,6 +730,11 @@ class Becky:
         facts = payload.get("facts") or {}
         if not question:
             return {"ok": False, "answer": "I did not hear a question.", "error": "empty question"}
+
+        # Portuguese (detected from the words, or sent by the device as "lang"): its own path (Phase 1, 2026-12-16)
+        lang = payload.get("lang") or (becky_pt.detect_lang(question) if becky_pt is not None else "en")
+        if lang == "pt" and becky_pt is not None:
+            return self.ask_pt(question, facts, t0)
 
         # radio commands (play / stop / volume) are answered by code; the result carries an "action"
         if self.radio is not None:
@@ -891,6 +927,108 @@ class Becky:
         self.write_log(result)
         return result
 
+    def ask_pt(self, question, facts, t0):
+        """A Portuguese question. Order: office holders / populations (code, English infobox first, then the
+        Portuguese one) -> open questions (model alone) -> Wikipedia (Portuguese, then English for names) -> sensor
+        facts -> the model alone for other knowledge questions. The answer is asked for in Portuguese (ANSWER_SUFFIX);
+        a refusal is "Nao sei.". Step 2 (time/date/calendar/news/radio in Portuguese) is not done yet: those questions
+        are not sent to the English handlers."""
+        P = becky_pt
+
+        def finish(result):
+            result.setdefault("ms", {})["total"] = int((time.time() - t0) * 1000)
+            self.write_log(result)
+            return result
+
+        base = {"ok": True, "question": question, "lang": "pt", "facts": "", "model": None, "raw": "", "guard": []}
+        oq = P.office_question(question)
+        if oq:
+            hit = None
+            for w in (self.wiki, self.wiki_pt):
+                if hit is None and w is not None and hasattr(w, "office_holder"):
+                    try:
+                        hit = w.office_holder(oq[0], oq[2])
+                    except Exception as exc:
+                        print("[office] error: %s: %s" % (type(exc).__name__, exc), file=sys.stderr)
+            r = dict(base, skill="office", answer=P.office_sentence(hit, oq) if hit else P.REFUSAL_PT,
+                     guard=[] if hit else ["office_unknown"])
+            if hit:
+                r["wiki"] = {"title": hit["title"], "topic": oq[2], "via": "infobox", "ms": 0}
+            return finish(r)
+        pq = P.population_question(question)
+        if pq:
+            for w in (self.wiki, self.wiki_pt):
+                if w is None or not hasattr(w, "population"):
+                    continue
+                try:
+                    phit = w.population(pq)
+                except Exception as exc:
+                    phit = None
+                    print("[population] error: %s: %s" % (type(exc).__name__, exc), file=sys.stderr)
+                if phit:
+                    return finish(dict(base, skill="population", answer=P.population_sentence(phit, pq),
+                                       wiki={"title": phit["title"], "topic": pq, "via": "infobox", "ms": 0}))
+        if self.warming:
+            return finish(dict(base, ok=False, answer=P.WARMING_MESSAGE_PT, error="model is still loading"))
+
+        ex = P.extract_topic(question)
+        sensor = P.is_sensor(question)
+        open_route = bool(self.open_knowledge and P.is_open(question) and not sensor)
+        wiki_hit = None
+        if not open_route and not sensor and ex and not pq:
+            for w in (self.wiki_pt, self.wiki):
+                if w is None:
+                    continue
+                try:
+                    wiki_hit = w.lookup(question, ex=ex)
+                except Exception as exc:
+                    print("[wiki] error: %s: %s" % (type(exc).__name__, exc), file=sys.stderr)
+                if wiki_hit:
+                    wiki_hit["lang"] = "pt" if w is self.wiki_pt else "en"
+                    break
+        if not wiki_hit and not sensor and ex and self.open_knowledge and not pq:
+            open_route = True
+        if open_route:
+            facts_text, system = "", OPEN_PROMPT
+            user_message = question + P.ANSWER_SUFFIX
+        elif wiki_hit:
+            facts_text, system = "From Wikipedia: " + P.localize_passage(wiki_hit["passage"]), None
+            user_message = question + " " + facts_text + P.ANSWER_SUFFIX
+        else:
+            facts_text = P.localize_facts(build_facts(question, facts, topics=P.fact_topics(question) if sensor else []))
+            system = None
+            user_message = (question + " " + facts_text).strip() + P.ANSWER_SUFFIX
+        result = dict(base, facts=facts_text, model=self.model)
+        if open_route:
+            result["route"] = "open"
+        if wiki_hit:
+            result["wiki"] = {"title": wiki_hit["title"], "topic": wiki_hit["topic"], "ms": wiki_hit.get("ms", 0),
+                              "via": wiki_hit.get("via", "title"), "lang": wiki_hit["lang"]}
+        try:
+            with self.model_lock:
+                t1 = time.time()
+                resp = self.call_model(user_message, system=system)
+                model_ms = int((time.time() - t1) * 1000)
+            raw = (resp.get("message") or {}).get("content", "")
+            answer, actions = guard_answer(question, facts_text, raw, wiki=bool(wiki_hit), open_=open_route, lang="pt")
+            if answer == REFUSAL and wiki_hit and self.open_knowledge:
+                t2 = time.time()
+                resp2 = self.call_model(question + P.ANSWER_SUFFIX, system=OPEN_PROMPT,
+                                        num_predict=min(self.num_predict, RETRY_NUM_PREDICT))
+                model_ms += int((time.time() - t2) * 1000)
+                raw2 = (resp2.get("message") or {}).get("content", "")
+                answer2, actions2 = guard_answer(question, "", raw2, open_=True, lang="pt")
+                if answer2 != REFUSAL:
+                    answer, raw, actions, resp = answer2, raw2, actions + ["retry_open"] + actions2, resp2
+                    result["route"] = "open-retry"
+            result.update({"answer": P.REFUSAL_PT if answer == REFUSAL else P.fix_numbers(answer), "raw": raw, "guard": actions,
+                           "ms": {"model": model_ms}, "eval_count": resp.get("eval_count")})
+        except Exception as exc:
+            result.update({"ok": False, "answer": P.FALLBACK_ERROR_PT, "raw": "", "guard": [],
+                           "error": "%s: %s" % (type(exc).__name__, exc), "ms": {}})
+        print("[pt] %r -> %r" % (question, result.get("answer")), file=sys.stderr)
+        return finish(result)
+
     def write_log(self, result):
         if not self.log_path:
             return
@@ -1055,6 +1193,9 @@ def main():
     ap.add_argument("--clock", type=int, choices=(12, 24), default=12, help="how times are spoken")
     ap.add_argument("--no-tasks", action="store_true", help="send every question to the model")
     ap.add_argument("--no-radio", action="store_true", help="turn the radio commands off")
+    ap.add_argument("--zim-pt", default="", metavar="FILE",
+                    help="Portuguese Wikipedia (Kiwix .zim) for Portuguese questions; mayors and populations still read "
+                         "the English one first; default: off (Portuguese then uses the English file for names)")
     ap.add_argument("--zim", default="", metavar="FILE",
                     help="offline Wikipedia (Kiwix .zim file, needs python-libzim) for general-knowledge questions; default: off")
     ap.add_argument("--wiki-short-chars", type=int, default=150,
@@ -1116,6 +1257,17 @@ def main():
             except Exception as exc:
                 print("note: Wikipedia is off (%s: %s)" % (type(exc).__name__, exc))
 
+    wiki_pt = None
+    if args.zim_pt and becky_wiki is not None:
+        try:
+            wiki_pt = becky_wiki.Wiki(becky_wiki.ZimBackend(os.path.expanduser(args.zim_pt)), max_chars=args.wiki_chars,
+                                      short_chars=args.wiki_short_chars, slack=args.wiki_slack)
+            wiki_pt.asof = becky_wiki.zim_month(args.zim_pt)
+            wiki_pt.home_regions = [r.strip() for r in (args.home_region or "").split(",") if r.strip()]
+            print("Portuguese Wikipedia is on: %s (snapshot %s)" % (args.zim_pt, wiki_pt.asof or "date unknown"))
+        except Exception as exc:
+            print("note: Portuguese Wikipedia is off (%s: %s)" % (type(exc).__name__, exc))
+
     tasks = None
     if not args.no_tasks and becky_tasks is not None:
         tasks = becky_tasks.Tasks(calendar_path=args.calendar, news_path=args.news,
@@ -1126,7 +1278,7 @@ def main():
         print("note: becky_tasks.py not found next to the server - tasks are off")
     becky = Becky(args.model, args.ollama, prompt, args.temperature, args.num_predict,
                   args.timeout, think=think, log_path=args.log or None, tasks=tasks, wiki=wiki,
-                  open_knowledge=not args.no_open, backend=args.backend,
+                  open_knowledge=not args.no_open, backend=args.backend, wiki_pt=wiki_pt,
                   radio=(becky_radio.Radio(gain=args.radio_gain, **radio_location_args(args))
                          if (becky_radio is not None and not args.no_radio) else None))
     if args.openai_nothink:
