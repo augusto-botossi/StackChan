@@ -863,5 +863,107 @@ class PopulationServerTests(unittest.TestCase):
         self.assertEqual(out["answer"], "According to Wikipedia, as of June 2026, Torgau has 98,765 inhabitants.")
         self.assertEqual(out["skill"], "population")
 
+
+class _PtWiki(FakeWiki):
+    """A Wikipedia fake that accepts an extracted topic (Portuguese path) and answers office/population questions."""
+    def __init__(self, hit=None, office=None, pop=None):
+        super().__init__(hit)
+        self.office_hit, self.pop_hit, self.asked = office, pop, []
+
+    def lookup(self, question, ex=False):
+        self.asked.append(ex)
+        return self.hit
+
+    def office_holder(self, office, place):
+        return self.office_hit
+
+    def population(self, place):
+        return self.pop_hit
+
+
+class PortugueseTests(unittest.TestCase):
+    """Phase 1 (2026-12-16): a Portuguese question takes its own path and gets a Portuguese answer."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.fake = HTTPServer(("127.0.0.1", 0), FakeOllama)
+        threading.Thread(target=cls.fake.serve_forever, daemon=True).start()
+        cls.url = "http://127.0.0.1:%d" % cls.fake.server_port
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.fake.shutdown()
+
+    def becky(self, wiki=None, wiki_pt=None):
+        return bs.Becky("test-model", self.url, bs.SYSTEM_PROMPT + bs.WIKI_PROMPT_ADDENDUM, timeout=5, wiki=wiki,
+                        wiki_pt=wiki_pt, open_knowledge=True)
+
+    def test_office_in_portuguese(self):
+        w = _PtWiki(office={"office": "mayor", "place": "Recklinghausen", "name": "Erik Muster", "title": "Recklinghausen",
+                            "asof": "June 2026"})
+        out = self.becky(wiki=w).ask({"question": "Quem é o prefeito de Recklinghausen?", "facts": FACTS})
+        self.assertEqual(out["answer"], "Segundo a Wikipédia, em junho de 2026, o cargo de prefeito de Recklinghausen "
+                                        "é ocupado por Erik Muster.")
+        self.assertEqual(out["lang"], "pt")
+
+    def test_office_unknown_is_nao_sei(self):
+        out = self.becky(wiki=_PtWiki()).ask({"question": "Quem é o prefeito de Wilsdruff?", "facts": FACTS})
+        self.assertEqual(out["answer"], "Não sei.")
+
+    def test_population_in_portuguese(self):
+        w = _PtWiki(pop={"place": "Torgau", "number": "98,765", "title": "Torgau", "asof": "June 2026"})
+        out = self.becky(wiki=w).ask({"question": "Quantas pessoas moram em Torgau?", "facts": FACTS})
+        self.assertEqual(out["answer"], "Segundo a Wikipédia, em junho de 2026, Torgau tem 98.765 habitantes.")
+
+    def test_wikipedia_pt_first_and_answer_suffix(self):
+        FakeOllama.reply = "A capital da Austrália é Camberra."
+        wpt = _PtWiki(hit=wiki_hit("Camberra é a capital da Austrália.", "Camberra"))
+        wen = _PtWiki(hit=wiki_hit("Canberra is the capital city of Australia.", "Canberra"))
+        out = self.becky(wiki=wen, wiki_pt=wpt).ask({"question": "Qual é a capital da Austrália?", "facts": FACTS})
+        self.assertEqual(out["answer"], "A capital da Austrália é Camberra.")
+        self.assertEqual(out["wiki"]["lang"], "pt")
+        self.assertEqual(wpt.asked, [("austrália", "capital")])
+        self.assertEqual(wen.asked, [])
+        self.assertIn("português do Brasil", FakeOllama.last_body["messages"][-1]["content"])
+
+    def test_refusal_becomes_nao_sei(self):
+        FakeOllama.reply = "Não sei."
+        out = self.becky().ask({"question": "Quem foi Marlene Voskuijlen?", "facts": FACTS})
+        self.assertEqual(out["answer"], "Não sei.")
+
+    def test_where_are_we_in_portuguese(self):
+        FakeOllama.reply = "Estamos perto de Recklinghausen, Alemanha."
+        out = self.becky().ask({"question": "Onde estamos?", "facts": FACTS})
+        self.assertEqual(out["answer"], "Estamos perto de Recklinghausen, Alemanha.")
+
+    def test_english_still_english(self):
+        FakeOllama.reply = "I don't know that."
+        out = self.becky().ask({"question": "Who was Marlene Voskuijlen?", "facts": FACTS})
+        self.assertEqual(out["answer"], bs.REFUSAL)
+        self.assertNotIn("lang", out)
+
+
+class PortugueseGuardTests(unittest.TestCase):
+    def test_numbers_by_digits(self):
+        facts = "From Wikipedia: Pico da Neblina is 2,995.3 metres above sea level."
+        ans, act = bs.guard_answer("Qual é a altura do Pico da Neblina?", facts, "O Pico da Neblina tem 2.995,3 metros.",
+                                   wiki=True, lang="pt")
+        self.assertEqual(ans, "O Pico da Neblina tem 2.995,3 metros.")
+        ans, act = bs.guard_answer("Qual é a altura do Pico da Neblina?", facts, "O Pico da Neblina tem 3.100 metros.",
+                                   wiki=True, lang="pt")
+        self.assertEqual(ans, bs.REFUSAL)
+
+    def test_names_without_accents(self):
+        facts = "From Wikipedia: Canberra is the capital city of Australia."
+        ans, act = bs.guard_answer("Qual é a capital da Austrália?", facts, "A capital da Austrália é Canberra.",
+                                   wiki=True, lang="pt")
+        self.assertEqual(ans, "A capital da Austrália é Canberra.")
+        ans, act = bs.guard_answer("Qual é a capital da Austrália?", facts, "A capital da Austrália é Sydney.",
+                                   wiki=True, lang="pt")
+        self.assertEqual(ans, bs.REFUSAL)
+
+    def test_nao_sei_is_a_refusal(self):
+        self.assertEqual(bs.guard_answer("Quem foi X?", "", "Não sei.", lang="pt")[0], bs.REFUSAL)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
