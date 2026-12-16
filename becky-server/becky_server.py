@@ -931,8 +931,9 @@ class Becky:
         """A Portuguese question. Order: office holders / populations (code, English infobox first, then the
         Portuguese one) -> open questions (model alone) -> Wikipedia (Portuguese, then English for names) -> sensor
         facts -> the model alone for other knowledge questions. The answer is asked for in Portuguese (ANSWER_SUFFIX);
-        a refusal is "Nao sei.". Step 2 (time/date/calendar/news/radio in Portuguese) is not done yet: those questions
-        are not sent to the English handlers."""
+        a refusal is "Nao sei.". Step 2 (2026-12-16): radio and tasks (time, date, calendar, next, status, news) come
+        first, answered by code with Portuguese sentences (becky_pt); only the news headlines use the model, to
+        translate them."""
         P = becky_pt
 
         def finish(result):
@@ -941,6 +942,45 @@ class Becky:
             return result
 
         base = {"ok": True, "question": question, "lang": "pt", "facts": "", "model": None, "raw": "", "guard": []}
+
+        # step 2: radio and tasks in Portuguese, answered by code (the news headlines are translated by the model)
+        if self.radio is not None and P.is_radio(question):
+            command, said = P.radio_query(question)
+            try:
+                rhit = self.radio.try_handle(command)
+            except Exception as exc:
+                rhit = ("Sorry, I could not do that.", None)
+                print("[radio] error: %s: %s" % (type(exc).__name__, exc), file=sys.stderr)
+            if rhit:
+                text, action = rhit
+                r = dict(base, skill="radio", answer=P.radio_reply(text, said, getattr(self.radio, "playing_raw", None) if action else None),
+                         radio_command=command)
+                if action:
+                    r["action"] = action
+                print("[pt radio] %r -> %r -> %r" % (question, command, text), file=sys.stderr)
+                return finish(r)
+        route = P.task_route(question) if self.tasks is not None else None
+        if route:
+            skill, offset = route
+            try:
+                if skill == "time":
+                    text = P.time_sentence(self.tasks.now())
+                elif skill == "date":
+                    import datetime as _dt
+                    text = P.date_sentence(self.tasks.now().date() + _dt.timedelta(days=offset), offset)
+                elif skill == "calendar":
+                    text = P.agenda_pt(self.tasks, offset)
+                elif skill == "next":
+                    text = P.next_pt(self.tasks)
+                elif skill == "status":
+                    text = P.status_pt(self.tasks, facts)
+                else:
+                    return finish(self.news_pt(base))
+            except Exception as exc:
+                print("[tasks] error: %s: %s" % (type(exc).__name__, exc), file=sys.stderr)
+                text = "Desculpe, não consegui fazer isso."
+            return finish(dict(base, skill=skill, answer=text))
+
         oq = P.office_question(question)
         if oq:
             hit = None
@@ -1028,6 +1068,34 @@ class Becky:
                            "error": "%s: %s" % (type(exc).__name__, exc), "ms": {}})
         print("[pt] %r -> %r" % (question, result.get("answer")), file=sys.stderr)
         return finish(result)
+
+    def news_pt(self, base):
+        """The headlines in Portuguese: the English lines from the news file, translated by the model in one call.
+        If the model is loading, fails, or returns a different number of lines, the English lines are read."""
+        P = becky_pt
+        items = self.tasks.headline_items()
+        if items is None:
+            return dict(base, skill="news", answer=P.NO_NEWS_PT)
+        lines, credit, age_h = items
+        lines = lines[:self.tasks.news_count]
+        translated, raw, ms = None, "", 0
+        if not self.warming:
+            try:
+                with self.model_lock:
+                    t1 = time.time()
+                    resp = self.call_model(P.news_prompt(lines), system=P.NEWS_TRANSLATE_SYSTEM,
+                                           num_predict=60 * len(lines) + 40, timeout=min(self.timeout, 40))
+                    ms = int((time.time() - t1) * 1000)
+                raw = (resp.get("message") or {}).get("content", "")
+                translated = P.parse_translation(raw, len(lines), lines)
+            except Exception as exc:
+                print("[pt news] translation failed: %s: %s" % (type(exc).__name__, exc), file=sys.stderr)
+        text = P.news_pt(lines, credit, age_h, self.tasks.news_max_age_h, translated)
+        r = dict(base, skill="news", answer=text, raw=raw, guard=[] if translated else ["news_untranslated"])
+        r["ms"] = {"model": ms}
+        if translated:
+            r["model"] = self.model
+        return r
 
     def write_log(self, result):
         if not self.log_path:

@@ -84,3 +84,67 @@ class TopicTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Step2RoutingTests(unittest.TestCase):
+    """Phase 1 step 2 (2026-12-16): Portuguese task and radio questions."""
+
+    def test_routes(self):
+        cases = {"Que horas são?": ("time", 0), "Que dia é hoje?": ("date", 0), "Que dia é amanhã?": ("date", 1),
+                 "O que tenho na agenda amanhã?": ("calendar", 1), "Quais são minhas reuniões hoje?": ("calendar", 0),
+                 "Qual é o meu próximo compromisso?": ("next", 0), "Quais são as notícias de hoje?": ("news", 0),
+                 "Notícias": ("news", 0), "Como está tudo?": ("status", 0)}
+        for q, want in cases.items():
+            self.assertEqual(P.task_route(q), want, q)
+
+    def test_not_tasks(self):
+        for q in ["O que são notícias falsas?", "Quem foi Pelé?", "Qual é a capital da Austrália?",
+                  "Toca uma bossa nova", "Que temperatura está fazendo?"]:
+            self.assertIsNone(P.task_route(q), q)
+
+    def test_time_sentences(self):
+        from datetime import datetime
+        self.assertEqual(P.time_sentence(datetime(2026, 1, 1, 14, 30)), "São 14 horas e 30 minutos.")
+        self.assertEqual(P.time_sentence(datetime(2026, 1, 1, 1, 5)), "É 1 hora e 5 minutos.")
+        self.assertEqual(P.time_sentence(datetime(2026, 1, 1, 12, 0)), "É meio-dia.")
+        self.assertEqual(P.time_sentence(datetime(2026, 1, 1, 0, 15)), "É meia-noite e 15 minutos.")
+        self.assertEqual(P.time_sentence(datetime(2026, 1, 1, 9, 1)), "São 9 horas e 1 minuto.")
+
+    def test_date_sentences(self):
+        from datetime import date
+        self.assertEqual(P.date_sentence(date(2026, 12, 16)), "Hoje é quarta-feira, 16 de dezembro.")
+        self.assertEqual(P.date_sentence(date(2027, 1, 1), 1), "Amanhã é sexta-feira, 1º de janeiro.")
+
+    def test_radio_queries(self):
+        self.assertEqual(P.radio_query("Toca uma bossa nova, por favor."), ("play some bossa nova", "bossa nova"))
+        self.assertEqual(P.radio_query("Toca música brasileira")[0], "play some brazilian music")
+        self.assertEqual(P.radio_query("Quero ouvir música clássica")[0], "play some classical")
+        self.assertEqual(P.radio_query("Liga o rádio")[0], "play some music")
+        self.assertEqual(P.radio_query("Coloca a rádio Antena 1"), ("play the radio station antena 1", "antena 1"))
+        self.assertEqual(P.radio_query("Toca a rádio de jazz")[0], "play some jazz")
+        self.assertFalse(P.is_radio("Liga a luz"))
+        self.assertTrue(P.is_radio("Põe uma estação de samba"))
+
+    def test_radio_replies(self):
+        self.assertEqual(P.radio_reply("Playing Radio Jazz.", "jazz"), "Tocando Radio Jazz.")
+        self.assertEqual(P.radio_reply("Playing Antena 1 S o Paulo SP ZYD823 94 7 MHz FM.", "",
+                                       "Antena 1 São Paulo SP ZYD823 94,7 MHz FM"), "Tocando Antena 1 São Paulo SP.")
+        self.assertEqual(P.station_name_pt("Ella Radio - Smooth Bossa Nova"), "Ella Radio")
+        self.assertEqual(P.station_name_pt("Rádio Globo 98.1 FM"), "Rádio Globo")
+        self.assertIsNone(P.station_name_pt("中国 50"))
+        self.assertEqual(P.station_name_pt("Antena 1 São Paulo SP aac"), "Antena 1 São Paulo SP")
+        self.assertEqual(P.station_name_pt("0R - MUSIC FOR SLEEP Sleep Relax Calm Me"), "Music For Sleep Sleep Relax Calm Me")
+        self.assertEqual(P.radio_reply("I could not find a station for xyz.", "xyz"), "Não encontrei uma estação para xyz.")
+        self.assertEqual(P.radio_reply("I cannot reach the radio directory right now.", ""),
+                         "Não consigo acessar o diretório de rádios agora.")
+
+    def test_news(self):
+        self.assertEqual(P.parse_translation("1. Um\n2. Dois\n", 2), ["Um", "Dois"])
+        self.assertIsNone(P.parse_translation("Um\n", 2))
+        self.assertIsNone(P.parse_translation("Chuva atinge 3 cidades", 1, ["Rain hits 4 cities"]))
+        self.assertEqual(P.parse_translation("Chuva atinge 4 cidades", 1, ["Rain hits 4 cities"]), ["Chuva atinge 4 cidades"])
+        t = P.news_pt(["One", "Two"], " from BBC News", 1, 12, ["Um", "Dois"])
+        self.assertEqual(t, "Estas são as principais manchetes da BBC News, traduzidas do inglês. Primeira: Um. Segunda: Dois.")
+        self.assertTrue(P.news_pt(["Q?"], "", 1, 12, ["O que significa?"]).endswith("Primeira: O que significa?"))
+        t = P.news_pt(["One"], "", 20, 12, None)
+        self.assertEqual(t, "Minhas notícias têm cerca de 20 horas. Estas são as principais manchetes, em inglês. Primeira: One.")
