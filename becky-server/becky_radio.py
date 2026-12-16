@@ -209,6 +209,7 @@ class Radio:
         self.default_query = default_query
         self.last_info = ""          # how the last station was found (written to the journal)
         self.playing = None          # name of the current station, or None
+        self.playing_raw = None      # the directory's own name (accents kept; the Portuguese reply cleans it itself)
         self.current_url = None      # its stream address (only ever taken from the directory)
         self.gain = gain             # linear volume factor applied to the stream (server option --radio-gain)
 
@@ -294,6 +295,7 @@ class Radio:
                 kind, text, station.get("name"), station.get("country") or "?", (station.get("tags") or "")[:60],
                 (self.home or {}).get("country_code") or "unknown", (", %d km away" % km) if km is not None else "")
             self.playing = name
+            self.playing_raw = station.get("name") or ""
             self.current_url = station.get("url_resolved") or station.get("url")
             return "Playing %s." % name, {"type": "radio_play", "name": name,
                                                            "stream": "/radio/stream"}

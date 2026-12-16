@@ -967,3 +967,79 @@ class PortugueseGuardTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class PortugueseStep2Tests(unittest.TestCase):
+    """Phase 1 step 2 (2026-12-16): tasks and radio in Portuguese."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.fake = HTTPServer(("127.0.0.1", 0), FakeOllama)
+        threading.Thread(target=cls.fake.serve_forever, daemon=True).start()
+        cls.url = "http://127.0.0.1:%d" % cls.fake.server_port
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.fake.shutdown()
+
+    def setUp(self):
+        import tempfile, os
+        from datetime import datetime
+        import becky_tasks as bt
+        self.dir = tempfile.mkdtemp()
+        cal = os.path.join(self.dir, "calendar.txt")
+        with open(cal, "w", encoding="utf-8") as f:
+            f.write("2026-12-16 09:30 Team meeting\n2026-12-17 14:00 Dentista\n2026-12-17 16:15 Call with Paul\n")
+        news = os.path.join(self.dir, "news.txt")
+        with open(news, "w", encoding="utf-8") as f:
+            f.write("# source https://feeds.bbci.co.uk/news/rss.xml\n# fetched 2026-12-16 08:00\nFirst headline\nSecond headline\n")
+        self.now = datetime(2026, 12, 16, 9, 0)
+        self.tasks = bt.Tasks(calendar_path=cal, news_path=news, now_fn=lambda: self.now)
+
+    def becky(self, radio=None):
+        return bs.Becky("test-model", self.url, bs.SYSTEM_PROMPT, timeout=5, tasks=self.tasks, radio=radio,
+                        open_knowledge=True)
+
+    def ask(self, q, radio=None):
+        return self.becky(radio).ask({"question": q, "facts": FACTS})
+
+    def test_time_and_date(self):
+        self.assertEqual(self.ask("Que horas são?")["answer"], "São 9 horas.")
+        self.assertEqual(self.ask("Que dia é hoje?")["answer"], "Hoje é quarta-feira, 16 de dezembro.")
+
+    def test_calendar_tomorrow(self):
+        out = self.ask("O que tenho na agenda amanhã?")
+        self.assertEqual(out["answer"], "Você tem 2 compromissos amanhã. Às 14 horas, Dentista. "
+                                        "Às 16 horas e 15 minutos, Call with Paul.")
+        self.assertEqual(out["skill"], "calendar")
+
+    def test_next(self):
+        self.assertEqual(self.ask("Qual é o meu próximo compromisso?")["answer"],
+                         "Seu próximo compromisso é às 9 horas e 30 minutos, Team meeting.")
+
+    def test_news_translated(self):
+        FakeOllama.reply = "Primeira manchete\nSegunda manchete"
+        out = self.ask("Quais são as notícias de hoje?")
+        self.assertEqual(out["answer"], "Estas são as principais manchetes da BBC News, traduzidas do inglês. "
+                                        "Primeira: Primeira manchete. Segunda: Segunda manchete.")
+        self.assertEqual(FakeOllama.last_body["messages"][0]["content"], bs.becky_pt.NEWS_TRANSLATE_SYSTEM)
+
+    def test_news_bad_translation_reads_english(self):
+        FakeOllama.reply = "Só uma linha"
+        out = self.ask("Quais são as notícias de hoje?")
+        self.assertIn("em inglês. Primeira: First headline.", out["answer"])
+        self.assertIn("news_untranslated", out["guard"])
+
+    def test_radio(self):
+        class R:
+            asked = []
+            def try_handle(self, q):
+                R.asked.append(q)
+                return "Playing Bossa Radio.", {"type": "radio_play", "name": "Bossa Radio", "stream": "/radio/stream"}
+        out = self.ask("Toca uma bossa nova, por favor.", radio=R())
+        self.assertEqual(out["answer"], "Tocando Bossa Radio.")
+        self.assertEqual(out["action"]["type"], "radio_play")
+        self.assertEqual(R.asked, ["play some bossa nova"])
+
+    def test_english_unchanged(self):
+        self.assertEqual(self.ask("What time is it?")["answer"], "It is 9:00 AM.")

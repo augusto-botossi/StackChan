@@ -281,3 +281,288 @@ def localize_passage(text):
     """Words Becky's English text cleaning puts into passages: '30,12 km squared' -> '30,12 km quadrados'."""
     t = re.sub(r"\bsquared\b", "quadrados", text or "")
     return re.sub(r"\bcubed\b", "cúbicos", t)
+
+
+# ----------------------------------------------------------------------------
+# Phase 1 step 2: time, date, calendar, news, status and radio in Portuguese (code, no model except the news
+# translation, which becky_server does). The routing mirrors becky_tasks.Tasks.try_answer; the sentences are built here.
+# ----------------------------------------------------------------------------
+DAYS_PT = ("segunda-feira", "terça-feira", "quarta-feira", "quinta-feira", "sexta-feira", "sábado", "domingo")
+ORDINALS_PT = ("Primeira", "Segunda", "Terceira", "Quarta", "Quinta", "Sexta", "Sétima", "Oitava")
+
+_TOMORROW_PT = re.compile(r"\bamanh[ãa]\b")
+_NEXT_PT = re.compile(r"\b(?:pr[óo]xim[oa]s? (?:compromissos?|reuni[ãa]o|reuni[õo]es|eventos?|encontros?)|"
+                      r"qual (?:é |e )?(?:o|a) pr[óo]xim[oa]|o que vem (?:agora|depois|a seguir))\b")
+_CAL_PT = re.compile(r"\b(?:agenda|compromissos?|reuni[ãa]o|reuni[õo]es|calend[áa]rio|meu dia|"
+                     r"o que (?:eu )?tenho (?:hoje|amanh[ãa]|pra|para|marcado))\b")
+_NEWS_PT = re.compile(r"\b(?:not[íi]cias?|manchetes?)\b")
+_NEWS_CUE_PT = re.compile(r"\b(?:quais|qual|me (?:conta|conte|diz|diga|d[áa]|fala|fale|l[êe])|[úu]ltimas|principais|"
+                          r"hoje|de hoje|tem|h[áa]|alguma|algumas|l[êe]|leia|ler|ouvir|novas|resumo|toca|toque)\b")
+_NEWS_META_PT = re.compile(r"\b(?:falsas?|fake|o que (?:é|são|e|sao) (?:uma )?not[íi]cias?)\b")
+_TIME_PT = re.compile(r"\b(?:que horas?|horas s[ãa]o|qual (?:é |e )?a hora|me (?:diz|diga|fala) as horas|hora certa|"
+                      r"horas agora|hora agora)\b")
+_DATE_PT = re.compile(r"\b(?:que dia (?:é|e|eh|cai|ser[áa])|qual (?:é |e )?a data|data de hoje|dia de hoje|"
+                      r"em que dia (?:estamos|n[óo]s estamos)|que dia da semana|dia do m[êe]s)\b")
+_STATUS_PT = re.compile(r"\b(?:como (?:est[áa]|est[ãa]o|anda) (?:tudo|as coisas)|situa[çc][ãa]o|vis[ãa]o geral|"
+                        r"resumo geral|status|me (?:conta|conte|fala|fale|diz|diga) tudo)\b")
+
+
+def task_route(question):
+    """(skill, offset) for a Portuguese task question, or None. Skills: next, calendar, news, time, date, status."""
+    q = norm(question)
+    tomorrow = 1 if _TOMORROW_PT.search(q) else 0
+    if _NEXT_PT.search(q):
+        return "next", 0
+    if _CAL_PT.search(q):
+        return "calendar", tomorrow
+    if _NEWS_PT.search(q) and not _NEWS_META_PT.search(q) and not re.search(r"\br[áa]dio\b", q) and \
+            (_NEWS_CUE_PT.search(q) or len(q.split()) <= 3):
+        return "news", 0
+    if _TIME_PT.search(q):
+        return "time", 0
+    if _DATE_PT.search(q):
+        return "date", tomorrow
+    if _STATUS_PT.search(q):
+        return "status", 0
+    return None
+
+
+def _num_pt(x):
+    """21.5 -> '21,5'; 21.0 -> '21'."""
+    f = float(x)
+    if f == int(f):
+        return str(int(f))
+    return ("%.1f" % f).rstrip("0").rstrip(".").replace(".", ",")
+
+
+def clock_pt(hh, mm):
+    """Spoken 24-hour time without the verb: '14 horas e 30 minutos', '1 hora', 'meio-dia e 15 minutos'."""
+    if hh == 0:
+        head = "meia-noite"
+    elif hh == 12:
+        head = "meio-dia"
+    else:
+        head = "%d hora%s" % (hh, "" if hh == 1 else "s")
+    if mm:
+        head += " e %d minuto%s" % (mm, "" if mm == 1 else "s")
+    return head
+
+
+def time_sentence(dt):
+    """'São 14 horas e 30 minutos.' / 'É 1 hora e 5 minutos.' / 'É meio-dia.'"""
+    verb = "São" if dt.hour not in (0, 1, 12) else "É"
+    return "%s %s." % (verb, clock_pt(dt.hour, dt.minute))
+
+
+def date_sentence(day, offset=0):
+    """'Hoje é quarta-feira, 16 de dezembro.' / 'Amanhã é quinta-feira, 17 de dezembro.'"""
+    d = "1º" if day.day == 1 else str(day.day)
+    return "%s é %s, %s de %s." % ("Amanhã" if offset else "Hoje", DAYS_PT[day.weekday()], d, MONTHS_PT[day.month - 1])
+
+
+def _at_pt(hh, mm):
+    """'Às 9 horas e 30 minutos' / 'À 1 hora' / 'Ao meio-dia' / 'À meia-noite'."""
+    c = clock_pt(hh, mm)
+    if hh == 12:
+        return "Ao " + c
+    if hh in (0, 1):
+        return "À " + c
+    return "Às " + c
+
+
+def _event_pt(hh, mm, title):
+    return "%s, %s." % (_at_pt(hh, mm), title.rstrip(". "))
+
+
+def agenda_pt(tasks, offset=0):
+    """The day's calendar in Portuguese. The event titles are read as written in the calendar file."""
+    from datetime import timedelta
+    day = tasks.now().date() + timedelta(days=offset)
+    word = "hoje" if offset == 0 else "amanhã"
+    events, status = tasks._read_calendar(day)
+    if status == "missing":
+        return "Ainda não tenho um arquivo de agenda."
+    if status == "stale":
+        return "Minha agenda está desatualizada, então não sei o que você tem %s." % word
+    if not events:
+        return "Você não tem compromissos %s." % word
+    n = len(events)
+    parts = ["Você tem %s %s." % ("um compromisso" if n == 1 else "%d compromissos" % n, word)]
+    for hh, mm, title in events[:tasks.max_events]:
+        parts.append(_event_pt(hh, mm, title))
+    if n > tasks.max_events:
+        parts.append("E mais %d." % (n - tasks.max_events))
+    return " ".join(parts)
+
+
+def next_pt(tasks):
+    now = tasks.now()
+    events, status = tasks._read_calendar(now.date())
+    if status == "missing":
+        return "Ainda não tenho um arquivo de agenda."
+    if status == "stale":
+        return "Minha agenda está desatualizada, então não sei."
+    upcoming = [e for e in events if (e[0], e[1]) > (now.hour, now.minute)]
+    if not upcoming:
+        return "Você não tem mais nada hoje."
+    hh, mm, title = upcoming[0]
+    return "Seu próximo compromisso é %s, %s." % (_at_pt(hh, mm).lower(), title.rstrip(". "))
+
+
+def status_pt(tasks, facts):
+    """'Tell me everything' in Portuguese, from the device facts and the SERVER clock (labels are not translated,
+    so they are left out)."""
+    facts = facts or {}
+    parts = [time_sentence(tasks.now())]
+    if facts.get("town"):
+        where = facts["town"] + (", " + facts["country"] if facts.get("country") else "")
+        parts.append("Estamos perto de %s." % localize_facts(where))
+    if facts.get("temperature_c") is not None:
+        parts.append("A temperatura é de %s graus." % _num_pt(facts["temperature_c"]))
+    if facts.get("humidity_pct") is not None:
+        parts.append("A umidade é de %s por cento." % _num_pt(facts["humidity_pct"]))
+    if facts.get("co2_ppm") is not None:
+        parts.append("O nível de CO2 é de %d ppm." % int(float(facts["co2_ppm"])))
+    if facts.get("altitude_m") is not None:
+        parts.append("A altitude é de %s metros." % _num_pt(facts["altitude_m"]))
+    return " ".join(parts)
+
+
+NO_NEWS_PT = "Ainda não tenho notícias."
+NEWS_TRANSLATE_SYSTEM = ("You translate English news headlines into Brazilian Portuguese. Keep names as they are. "
+                         "Reply with exactly one translated headline per line, in the same order, with no numbers, "
+                         "no quotes and nothing else.")
+
+
+def news_prompt(lines):
+    return "\n".join(lines)
+
+
+def parse_translation(content, n, source=None):
+    """The model's translated lines, or None when the count does not match or a line's numbers differ from its
+    English line (then the English lines are read; the same guard as fetch_news.py)."""
+    out = []
+    for raw in (content or "").splitlines():
+        line = re.sub(r"^\s*(?:\d+[.)]|[-*•])\s*", "", raw).strip().strip('"“”')
+        if line:
+            out.append(line)
+    if len(out) != n:
+        return None
+    if source:
+        digits = lambda t: sorted(re.findall(r"\d+", t.replace(".", "").replace(",", "")))
+        if any(digits(a) != digits(b) for a, b in zip(source, out)):
+            return None
+    return out
+
+
+def news_pt(lines, credit, age_h, max_age_h, translated=None):
+    """The headlines answer in Portuguese. translated = the Portuguese lines (None: the English lines are read, with
+    a note)."""
+    parts = []
+    if age_h > max_age_h:
+        parts.append("Minhas notícias têm cerca de %d horas." % int(age_h))
+    src = " da BBC News" if credit else ""
+    if translated:
+        parts.append("Estas são as principais manchetes%s, traduzidas do inglês." % src)
+        heads = translated
+    else:
+        parts.append("Estas são as principais manchetes%s, em inglês." % src)
+        heads = lines
+    for i, title in enumerate(heads):
+        title = " ".join(title.rstrip(". ").split()[:25])
+        end = "" if title.endswith(("?", "!")) else "."
+        parts.append("%s: %s%s" % (ORDINALS_PT[i] if i < len(ORDINALS_PT) else "Próxima", title, end))
+    return " ".join(parts)
+
+
+# -- radio ------------------------------------------------------------------------
+_PLAY_PT = re.compile(r"\b(?:toca|toque|tocar|tocando|coloca|coloque|colocar|p[õo]e|ponha|bota|bote|botar|"
+                      r"quero ouvir|queria ouvir|gostaria de ouvir|vamos ouvir|liga|ligue|ligar)\b")
+_MUSIC_PT = re.compile(r"\b(?:m[úu]sicas?|r[áa]dio|r[áa]dios|esta[çc][ãa]o|can[çc][õo]es|can[çc][ãa]o|samba|bossa nova|mpb|"
+                       r"sertanejo|forr[óo]|pagode|ax[ée]|choro|funk|jazz|rock|pop|cl[áa]ssica|blues|reggae|country|"
+                       r"metal|eletr[ôo]nica|techno|house|hip hop|rap|folk|soul|lounge|[óo]pera|schlager|ambiente|"
+                       r"relaxante|calma|antigas|anos (?:60|70|80|90))\b")
+# Portuguese words -> the English terms becky_radio searches with (genres and countries of becky_radio)
+_RADIO_MAP = (
+    (r"m[úu]sica cl[áa]ssica|cl[áa]ssica", "classical"), (r"m[úu]sica eletr[ôo]nica|eletr[ôo]nica", "electronic"),
+    (r"m[úu]sicas? antigas|antigas|anos (?:60|70|80|90)", "oldies"), (r"relaxante|calma|ambiente", "chill"),
+    (r"[óo]pera", "opera"), (r"forr[óo]", "forro"), (r"ax[ée]", "axe"),
+    (r"brasileir[ao]s?|do brasil", "brazilian"), (r"alem[ãa]s?|da alemanha", "german"),
+    (r"portugues[ae]s?|de portugal", "portuguese"), (r"francesas?|franceses|da fran[çc]a", "french"),
+    (r"italian[ao]s?|da it[áa]lia", "italian"), (r"espanhol[ae]?s?|da espanha", "spanish"),
+    (r"americanas?|americanos|dos estados unidos", "american"), (r"brit[âa]nic[ao]s?|ingles[ae]s?", "british"),
+    (r"japones[ae]s?|do jap[ãa]o", "japanese"), (r"argentin[ao]s?", "argentinian"), (r"mexican[ao]s?", "mexican"),
+    (r"not[íi]cias", "news"),
+)
+_RADIO_FILLER = re.compile(r"\b(?:por favor|pra mim|para mim|voc[êe]|pode|poderia|consegue|quero|queria|gostaria|vamos|"
+                           r"de ouvir|ouvir|toca|toque|tocar|coloca|coloque|colocar|p[õo]e|ponha|bota|bote|botar|liga|"
+                           r"ligue|ligar|um pouco|uma|um|uns|umas|algumas?|alguns?|o|a|os|as|de|da|do|das|dos|me|"
+                           r"m[úu]sicas?|r[áa]dios?|esta[çc][ãa]o|can[çc][õo]es|can[çc][ãa]o|tipo)\b")
+
+
+def is_radio(question):
+    q = norm(question)
+    return bool(_PLAY_PT.search(q) and _MUSIC_PT.search(q))
+
+
+def radio_query(question):
+    """(english_command, said_text): 'Toca uma bossa nova' -> ('play some bossa nova', 'bossa nova');
+    'Toca música brasileira' -> ('play some brazilian music', 'música brasileira'); 'Liga o rádio' -> ('play some
+    music', '')."""
+    q = norm(question)
+    said = re.sub(r"\s+", " ", _RADIO_FILLER.sub(" ", q)).strip()
+    said_full = re.sub(r"\s+", " ", re.sub(r"\b(?:por favor|pra mim|para mim|voc[êe]|pode|poderia|consegue|quero|"
+                                           r"queria|gostaria|vamos|de ouvir|ouvir|toca|toque|tocar|coloca|coloque|"
+                                           r"colocar|p[õo]e|ponha|bota|bote|botar|liga|ligue|ligar|um pouco|uma|um|"
+                                           r"uns|umas|algumas?|alguns?)\b", " ", q)).strip()
+    said_full = re.sub(r"^(?:(?:o|a|os|as|na|no)\s+)+", "", said_full)
+    named = re.search(r"\b(?:r[áa]dio|esta[çc][ãa]o)\s+(?!de\b|do\b|da\b|dos\b|das\b|com\b)(.+)$", q)
+    if named and not any(re.search(r"\b(?:%s)\b" % rx, named.group(1)) for rx, _ in _RADIO_MAP) \
+            and not _MUSIC_PT.search(named.group(1)):
+        name = re.sub(r"\s+por favor$", "", named.group(1)).strip()
+        return "play the radio station %s" % name, name
+    en = said
+    for rx, term in _RADIO_MAP:
+        en = re.sub(r"\b(?:%s)\b" % rx, term, en)
+    en = re.sub(r"\s+", " ", en).strip()
+    country = en.split() and any(w in ("brazilian", "german", "portuguese", "french", "italian", "spanish", "american",
+                                       "british", "japanese", "argentinian", "mexican") for w in en.split())
+    if not en:
+        cmd = "play some music"
+    elif country and len(en.split()) == 1:
+        cmd = "play some %s music" % en
+    else:
+        cmd = "play some %s" % en
+    return cmd, said_full or said
+
+
+def station_name_pt(raw, limit=40):
+    """A station name for the Portuguese voice: accents kept, call signs and frequencies dropped, the part after
+    ' - ' or ' | ' dropped. 'Antena 1 São Paulo SP ZYD823 94,7 MHz FM' -> 'Antena 1 São Paulo SP'. None = unusable."""
+    parts = [p for p in re.split(r"\s+[-|–—]\s+", raw or "") if p.strip()]
+    first = parts[0] if parts else ""
+    if len(re.findall(r"[A-Za-zÀ-ÿ]", first)) < 3 and len(parts) > 1:
+        first = parts[1]                                                   # '0R - MUSIC FOR SLEEP' -> the second part
+    n = re.sub(r"\b(?:aac\+?|mp3|ogg|opus|flac|hls|hd|hq|\d+\s*k(?:bps)?|kbps|stream|webradio)\b", " ", first, flags=re.I)
+    n = re.sub(r"\b[A-Z]{2,4}\d{3}\b", " ", n)
+    if sum(1 for w in n.split() if len(w) >= 3 and w.isupper()) >= 2:   # shouted words: 'MUSIC FOR SLEEP' -> 'Music For Sleep'
+        n = " ".join(w.capitalize() if len(w) >= 3 and w.isupper() else w for w in n.split())                          # call signs (ZYD823)
+    n = re.sub(r"\b\d+(?:[.,]\d+)?\s*(?:MHz|mhz|kHz|AM|FM)\b", " ", n)   # 94,7 MHz / 98.1 FM
+    n = re.sub(r"\b(?:MHz|kHz|FM)\b", " ", n)
+    n = re.sub(r"[^A-Za-zÀ-ÿ0-9 .&'+]", " ", n)
+    n = re.sub(r"\s+", " ", n).strip(" -.")
+    if len(n) > limit:
+        n = n[:limit].rsplit(" ", 1)[0]
+    return n if len(re.findall(r"[A-Za-zÀ-ÿ]", n)) >= 3 else None
+
+
+def radio_reply(english, said, raw_name=None):
+    """becky_radio's English reply -> Portuguese (raw_name: the directory's name, used when it cleans up well)."""
+    m = re.match(r"Playing (.+)\.$", english or "")
+    if m:
+        return "Tocando %s." % (station_name_pt(raw_name) or m.group(1))
+    if (english or "").startswith("I could not find a station"):
+        return "Não encontrei uma estação para %s." % (said or "isso")
+    if (english or "").startswith("I cannot reach the radio directory"):
+        return "Não consigo acessar o diretório de rádios agora."
+    return "Desculpe, não consegui fazer isso."

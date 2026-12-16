@@ -227,10 +227,12 @@ class Tasks:
         return "Your next appointment is at %s, %s." % (t, title.rstrip(". "))
 
     # -- news ----------------------------------------------------------------------
-    def headlines(self):
+    def headline_items(self):
+        """(lines, credit, age_h) from the news file, or None when there is no news. Shared by the English
+        headlines() and the Portuguese answer (becky_server.ask_pt translates the lines)."""
         path = self.news_path
         if not path or not os.path.exists(path):
-            return "I have no news yet."
+            return None
         lines, fetched, credit = [], None, ""
         with open(path, encoding="utf-8") as f:
             for raw in f:
@@ -249,11 +251,18 @@ class Tasks:
                     continue          # an English voice cannot read it (e.g. a translation that drifted into Chinese)
                 lines.append(line)
         if not lines:
-            return "I have no news yet."
+            return None
         now = self.now()
         if fetched is None:
             fetched = datetime.fromtimestamp(os.path.getmtime(path))
         age_h = (now.replace(tzinfo=None) - fetched).total_seconds() / 3600.0
+        return lines, credit, age_h
+
+    def headlines(self):
+        items = self.headline_items()
+        if items is None:
+            return "I have no news yet."
+        lines, credit, age_h = items
         parts = []
         if age_h > self.news_max_age_h:
             parts.append("My news is about %d hours old." % int(age_h))
