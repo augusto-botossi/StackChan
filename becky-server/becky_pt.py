@@ -582,7 +582,8 @@ def news_native_pt(lines, credit, age_h, max_age_h):
     parts = []
     if age_h > max_age_h:
         parts.append("Minhas notícias têm cerca de %d horas." % int(age_h))
-    parts.append("Estas são as principais manchetes%s." % (" da BBC News Brasil" if credit else ""))
+    src = " da DW Brasil" if "DW" in (credit or "") else (" da BBC News Brasil" if credit else "")
+    parts.append("Estas são as principais manchetes%s." % src)
     for i, title in enumerate(lines):
         title = _speech_title(title)
         end = "" if title.endswith(("?", "!")) else "."

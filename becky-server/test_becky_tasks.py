@@ -315,6 +315,14 @@ class FetchNewsPtTests(unittest.TestCase):
         self.assertFalse(fn.is_sensitive("Fim da escala 6x1: o que muda"))
         self.assertFalse(fn.is_sensitive("Grapes harvest begins"))      # 'rape' only as a whole word
 
+    def test_dw_credit(self):
+        import tempfile, os
+        p = os.path.join(tempfile.mkdtemp(), "news_pt.txt")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("# fetched 2026-11-16 08:00\n# source https://rss.dw.com/xml/rss-br-all\nNotícia um\n")
+        t = make_tasks(MONDAY_1430, news_text="# fetched 2026-11-16 08:00\nFirst story\n")
+        self.assertEqual(t.headline_items(p)[1], " from DW")
+
     def test_second_news_file(self):
         import tempfile, os
         d = tempfile.mkdtemp()
