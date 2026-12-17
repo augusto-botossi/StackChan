@@ -81,9 +81,11 @@ def _plural(n, word):
 
 class Tasks:
     def __init__(self, calendar_path=None, news_path=None, tz="Europe/Berlin", clock=12,
-                 now_fn=None, news_count=5, news_max_age_h=12, max_events=6, labels=None):
+                 now_fn=None, news_count=5, news_max_age_h=12, max_events=6, labels=None, news_pt_path=None):
         self.calendar_path = os.path.expanduser(calendar_path) if calendar_path else None
         self.news_path = os.path.expanduser(news_path) if news_path else None
+        # Portuguese headlines (BBC News Brasil, fetch_news.py --no-translate), read by becky_server.ask_pt
+        self.news_pt_path = os.path.expanduser(news_pt_path) if news_pt_path else None
         self.tz = tz
         self.clock = clock
         self.now_fn = now_fn
@@ -227,10 +229,10 @@ class Tasks:
         return "Your next appointment is at %s, %s." % (t, title.rstrip(". "))
 
     # -- news ----------------------------------------------------------------------
-    def headline_items(self):
-        """(lines, credit, age_h) from the news file, or None when there is no news. Shared by the English
-        headlines() and the Portuguese answer (becky_server.ask_pt translates the lines)."""
-        path = self.news_path
+    def headline_items(self, path=None):
+        """(lines, credit, age_h) from the news file (or `path`, e.g. news_pt_path), or None when there is no news.
+        Shared by the English headlines() and the Portuguese answer (becky_server.ask_pt)."""
+        path = path or self.news_path
         if not path or not os.path.exists(path):
             return None
         lines, fetched, credit = [], None, ""

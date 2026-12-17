@@ -148,3 +148,51 @@ class Step2RoutingTests(unittest.TestCase):
         self.assertTrue(P.news_pt(["Q?"], "", 1, 12, ["O que significa?"]).endswith("Primeira: O que significa?"))
         t = P.news_pt(["One"], "", 20, 12, None)
         self.assertEqual(t, "Minhas notícias têm cerca de 20 horas. Estas são as principais manchetes, em inglês. Primeira: One.")
+
+    def test_translation_names(self):
+        common = {"rain", "police", "first", "man", "trump"}
+        # the 2026-12-16 case: a name replaced with a title -> English is read, with the reason
+        why = []
+        self.assertIsNone(P.parse_translation("Secretário de cultura critica a BBC", 1,
+                                              ["Culture Secretary Lisa Nandy criticises BBC"], why, common))
+        self.assertEqual(why, ["name_missing(Lisa,Nandy)"])
+        why = []
+        self.assertIsNone(P.parse_translation("Secretária de cultura diz que a BBC precisa mudar", 1,
+                                              ["Nandy says BBC must change"], why, common))
+        self.assertEqual(why, ["name_missing(Nandy)"])
+        # names kept, also with another spelling (Zelensky / Zelenski) or a possessive 's
+        self.assertEqual(P.parse_translation("Nandy diz que a BBC precisa mudar", 1, ["Nandy says BBC must change"],
+                                             None, common), ["Nandy diz que a BBC precisa mudar"])
+        self.assertIsNotNone(P.parse_translation("Zelenski se reúne com Starmer em Londres", 1,
+                                                 ["Zelensky meets Starmer in London"], None, common))
+        self.assertIsNotNone(P.parse_translation("O plano de Reeves para o orçamento", 1,
+                                                 ["Reeves's Budget plan"], None, common))
+        # words a translation changes (countries, months, titles, acronyms) and common first words
+        self.assertIsNotNone(P.parse_translation("Chuva forte atinge a Alemanha em dezembro", 1,
+                                                 ["Rain hits Germany in December"], None, common))
+        self.assertIsNotNone(P.parse_translation("Polícia do Reino Unido prende homem", 1,
+                                                 ["Police in UK arrest man"], None, common))
+        self.assertIsNotNone(P.parse_translation("Guerra na Ucrânia: o que sabemos", 1,
+                                                 ["Ukraine war: What we know"], None, common | {"what"}))
+        # without a word list the first word is not checked
+        self.assertIsNotNone(P.parse_translation("Secretária diz que a BBC precisa mudar", 1,
+                                                 ["Nandy says BBC must change"], None, set()))
+        why = []
+        self.assertIsNone(P.parse_translation("Um", 2, ["One", "Two"], why, common))
+        self.assertEqual(why, ["line_count(1/2)"])
+
+    def test_headline_names(self):
+        common = {"rain", "flood", "i", "lost", "everything"}
+        self.assertEqual(P.headline_names("'I lost everything' - Flood victims meet Prince William", common),
+                         ["William"])
+        self.assertEqual(P.headline_names("Jean-Paul Gaultier opens show in Paris", common),
+                         ["Jean-Paul", "Gaultier", "Paris"])
+        self.assertEqual(P.headline_names("NHS and US talks", common), [])
+
+    def test_news_native_pt(self):
+        t = P.news_native_pt(["'Vingadores: Doutor Destino': superprodução 'preguiçosa' agrada, diz crítica",
+                              "Copo d'água custa R$ 5"], " from BBC News", 2, 12)
+        self.assertEqual(t, "Estas são as principais manchetes da BBC News Brasil. Primeira: Vingadores: Doutor "
+                            "Destino: superprodução preguiçosa agrada, diz crítica. Segunda: Copo d'água custa R$ 5.")
+        self.assertTrue(P.news_native_pt(["Um"], "", 20, 12).startswith(
+            "Minhas notícias têm cerca de 20 horas. Estas são as principais manchetes. Primeira: Um."))

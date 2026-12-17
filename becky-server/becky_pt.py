@@ -438,20 +438,115 @@ def news_prompt(lines):
     return "\n".join(lines)
 
 
-def parse_translation(content, n, source=None):
-    """The model's translated lines, or None when the count does not match or a line's numbers differ from its
-    English line (then the English lines are read; the same guard as fetch_news.py)."""
+# Capitalized English words that a correct translation changes (countries, nationalities, months, titles, parties,
+# institutions): not checked as names. Lower case, no accents.
+_TRANSLATED_EN = set("""
+january february march april may june july august september october november december
+monday tuesday wednesday thursday friday saturday sunday
+england english scotland scottish wales welsh ireland irish northern britain british briton britons uk europe european
+europeans germany german germans spain spanish ukraine ukrainian ukrainians brazil brazilian brazilians japan japanese
+iran iranian syria syrian egypt egyptian lebanon lebanese turkey turkish greece greek poland polish sweden swedish
+norway norwegian denmark danish finland finnish netherlands dutch belgium belgian switzerland swiss austria austrian
+mexico mexican canada canadian australia australian india indian pakistan pakistani africa african south north east
+west america american americans united states kingdom korea korean saudi arabia palestinian palestinians israeli
+israelis russian russians chinese french italian afghan afghanistan london moscow beijing brussels geneva hungary
+hungarian romania romanian czech slovakia croatia serbia serbian sudan ethiopia nigeria nigerian kenya kenyan
+algeria morocco libya yemen iraq iraqi jordan qatar emirates arab arabs gulf middle western eastern southern
+king queen prince princess royal royals pope president presidential prime minister ministers chancellor secretary
+parliament parliamentary congress senate senator supreme court government labour tory tories conservative
+conservatives democrat democrats democratic republican republicans liberal liberals green greens party christmas
+easter new year day world cup olympics olympic premier league champions church catholic christian muslim muslims
+jewish god army navy police home office foreign treasury budget bank royal mail commons lords house white
+""".split())
+_CAP_WORD = re.compile(r"[^\W\d_][^\W_]*(?:-[^\W\d_][^\W_]*)*")
+COMMON_WORDS_PATH = "/usr/share/dict/words"
+_common_words = None
+
+
+def common_words(path=None):
+    """Lower-case English words from the system word list (Ubuntu package wamerican), used to tell a headline's first
+    word ('Rain', 'Police') from a name ('Nandy'). Empty set when the file is missing: first words are then not
+    checked."""
+    global _common_words
+    if path is not None:
+        return _load_words(path)
+    if _common_words is None:
+        _common_words = _load_words(COMMON_WORDS_PATH)
+    return _common_words
+
+
+def _load_words(path):
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            return {w.strip() for w in f if w.strip() and w.strip().islower()}
+    except OSError:
+        return set()
+
+
+def headline_names(line, common=None):
+    """Capitalized words of an English headline that look like names: not acronyms (UK, NHS), not words a translation
+    changes (_TRANSLATED_EN), and, at the start of the line or of a part after ':', ' - ' or a quote, only words
+    that are not in the common English word list."""
+    common = common_words() if common is None else common
+    names = []
+    for m in _CAP_WORD.finditer(line or ""):
+        w = m.group(0)
+        if not w[0].isupper() or len(w) < 3 or w.isupper():
+            continue
+        if fold(w) in _TRANSLATED_EN:
+            continue
+        before = line[:m.start()].rstrip()
+        initial = before == "" or before.endswith((":", " -", "\u2013", "\u2014", "'", '"', "\u2018", "\u201c", "?", "!", "."))
+        if initial and (not common or w.lower() in common):
+            continue
+        names.append(w)
+    return names
+
+
+def missing_names(english, portuguese, common=None):
+    """Names of the English headline that the translation lost (the model once turned 'Nandy' into 'secretário de
+    cultura'). A name counts as kept when its accent-free form, or its first 4 letters, start a word of the
+    translation (Zelensky / Zelenski)."""
+    words = re.findall(r"[a-z0-9]+", fold(portuguese))
+    text = " ".join(words)
+    lost = []
+    for name in headline_names(english, common):
+        f = fold(name)
+        parts = re.findall(r"[a-z0-9]+", f)
+        if parts and " ".join(parts) in text:
+            continue
+        if len(f) >= 4 and any(w.startswith(f[:4]) for w in words):
+            continue
+        lost.append(name)
+    return lost
+
+
+def parse_translation(content, n, source=None, why=None, common=None):
+    """The model's translated lines, or None when the count does not match, a line's numbers differ from its
+    English line, or a name of the English line is missing from its translation (then the English lines are read;
+    the numbers check is the same guard as fetch_news.py). why: an optional list that gets the reason."""
     out = []
     for raw in (content or "").splitlines():
         line = re.sub(r"^\s*(?:\d+[.)]|[-*•])\s*", "", raw).strip().strip('"“”')
         if line:
             out.append(line)
     if len(out) != n:
+        if why is not None:
+            why.append("line_count(%d/%d)" % (len(out), n))
         return None
     if source:
         digits = lambda t: sorted(re.findall(r"\d+", t.replace(".", "").replace(",", "")))
-        if any(digits(a) != digits(b) for a, b in zip(source, out)):
-            return None
+        for a, b in zip(source, out):
+            if digits(a) != digits(b):
+                if why is not None:
+                    why.append("numbers_differ")
+                return None
+        for a, b in zip(source, out):
+            lost = missing_names(a, b, common)
+            if lost:
+                if why is not None:
+                    why.append("name_missing(%s)" % ",".join(lost))
+                return None
     return out
 
 
@@ -470,6 +565,26 @@ def news_pt(lines, credit, age_h, max_age_h, translated=None):
         heads = lines
     for i, title in enumerate(heads):
         title = " ".join(title.rstrip(". ").split()[:25])
+        end = "" if title.endswith(("?", "!")) else "."
+        parts.append("%s: %s%s" % (ORDINALS_PT[i] if i < len(ORDINALS_PT) else "Próxima", title, end))
+    return " ".join(parts)
+
+
+def _speech_title(title):
+    """A BBC Brasil title for the voice: quotation marks removed (not apostrophes inside words), at most 25 words."""
+    t = re.sub(r"(?<![^\W\d_])['\u2018\u2019\u201c\u201d\"]|['\u2018\u2019\u201c\u201d\"](?![^\W\d_])", "", title)
+    t = re.sub(r"\s+", " ", t).strip()
+    return " ".join(t.rstrip(". ").split()[:25])
+
+
+def news_native_pt(lines, credit, age_h, max_age_h):
+    """The headlines answer from the Portuguese news file (BBC News Brasil, read as written)."""
+    parts = []
+    if age_h > max_age_h:
+        parts.append("Minhas notícias têm cerca de %d horas." % int(age_h))
+    parts.append("Estas são as principais manchetes%s." % (" da BBC News Brasil" if credit else ""))
+    for i, title in enumerate(lines):
+        title = _speech_title(title)
         end = "" if title.endswith(("?", "!")) else "."
         parts.append("%s: %s%s" % (ORDINALS_PT[i] if i < len(ORDINALS_PT) else "Próxima", title, end))
     return " ".join(parts)
