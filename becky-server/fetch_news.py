@@ -46,7 +46,7 @@ import time
 import urllib.request
 import xml.etree.ElementTree as ET
 
-VERSION = "0.4"
+VERSION = "0.5"
 
 DEFAULT_FEED = "https://g1.globo.com/rss/g1/"
 DEFAULT_MODEL = "qwen3:30b-a3b-instruct-2507-q4_K_M"
@@ -84,7 +84,8 @@ def parse_titles(xml_bytes, count, newest_first=False, max_age_h=0, now=None):
 # Video / live-programme entries are not news ("Assista ao Gazeta Meio Dia", "Assista ao vivo o Vanguarda"): an
 # English voice reading "Watch ..." is useless. Matched on the Portuguese title, before translation.
 _MEDIA_RE = re.compile(r"^\s*(assista|veja (o|a|os|as) (v[ií]deo|programa|[ií]ntegra)|ao vivo|acompanhe ao vivo|"
-                       r"ou[cç]a|v[ií]deos?\s*:|podcast|em [áa]udio\s*[|:]|em v[íi]deo\s*[|:]|[áa]udio\s*[|:])", re.I)
+                       r"ou[cç]a|v[ií]deos?\s*:|podcast|em [áa]udio\s*[|:]|em v[íi]deo\s*[|:]|[áa]udio\s*[|:]|"
+                       r"watch\s*:|listen\s*:|in pictures\s*:|in video\s*:)", re.I)   # English (BBC) since v0.5
 
 # --skip-sensitive: topics a robot in a family room should not read out unasked (Portuguese and English).
 _SENSITIVE_RE = re.compile(r"\b(estupr\w*|abus\w* sexua\w*|pedofil\w*|suic[íi]d\w*|automutila\w*|"

@@ -323,6 +323,19 @@ class FetchNewsPtTests(unittest.TestCase):
         t = make_tasks(MONDAY_1430, news_text="# fetched 2026-11-16 08:00\nFirst story\n")
         self.assertEqual(t.headline_items(p)[1], " from DW")
 
+    def test_english_media_items(self):
+        self.assertTrue(fn.is_media_item("Watch: Key measures in Burnham's 10-year plan"))
+        self.assertTrue(fn.is_media_item("Listen: The week in politics"))
+        self.assertTrue(fn.is_media_item("In pictures: Christmas markets"))
+        self.assertFalse(fn.is_media_item("What's in the prime minister's 10-year plan?"))
+        self.assertFalse(fn.is_media_item("Fans watch: a record crowd"))       # only at the start
+
+    def test_question_headline_has_no_extra_period(self):
+        news = "# fetched 2026-11-16 08:00\nWhat does the plan mean for you?\nSecond story\n"
+        t = make_tasks(MONDAY_1430, news_text=news)
+        self.assertEqual(t.try_answer("What are the headlines?")[1], "Here are the top headlines. "
+                         "First: What does the plan mean for you? Second: Second story.")
+
     def test_second_news_file(self):
         import tempfile, os
         d = tempfile.mkdtemp()

@@ -274,5 +274,6 @@ class Tasks:
         for i, title in enumerate(lines[:self.news_count]):
             words = title.rstrip(". ").split()
             title = " ".join(words[:25])
-            parts.append("%s: %s." % (ORDINALS[i] if i < len(ORDINALS) else "Next", title))
+            end = "" if title.endswith(("?", "!")) else "."      # no "plan?." (2026-12-17)
+            parts.append("%s: %s%s" % (ORDINALS[i] if i < len(ORDINALS) else "Next", title, end))
         return " ".join(parts)
