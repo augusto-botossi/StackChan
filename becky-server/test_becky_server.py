@@ -943,6 +943,54 @@ class PortugueseTests(unittest.TestCase):
         self.assertNotIn("lang", out)
 
 
+class LanguageModeTests(unittest.TestCase):
+    """Phase 2 (2026-12-17): "Let's speak Portuguese" -> English questions are translated and answered in Portuguese."""
+
+    def becky(self, replies):
+        b = bs.Becky("test-model", "http://127.0.0.1:9", bs.SYSTEM_PROMPT, timeout=5, open_knowledge=True)
+        self.calls = []
+
+        def call_model(user_message, timeout=None, system=None, num_predict=None):
+            self.calls.append((user_message, system))
+            return {"message": {"content": replies.pop(0)}}
+        b.call_model = call_model
+        return b
+
+    def test_switch_and_translate(self):
+        b = self.becky(["Qual é a capital da Austrália?", "A capital da Austrália é Camberra."])
+        out = b.ask({"question": "Let's speak Portuguese.", "facts": FACTS})
+        self.assertEqual(out["answer"], "Tudo bem! Agora eu falo português.")
+        self.assertEqual(out["lang"], "pt")
+        self.assertEqual(b.lang_mode, "pt")
+        out = b.ask({"question": "What is the capital of Australia?", "facts": FACTS})
+        self.assertEqual(out["lang"], "pt")
+        self.assertEqual(out["answer"], "A capital da Austrália é Camberra.")
+        self.assertEqual(out["asked_en"], "What is the capital of Australia?")
+        self.assertEqual(out["question"], "Qual é a capital da Austrália?")
+        self.assertEqual(self.calls[0][1], bs.becky_pt.QUESTION_TRANSLATE_SYSTEM)
+
+    def test_back_to_english(self):
+        b = self.becky([])
+        b.ask({"question": "Let's speak Portuguese.", "facts": FACTS})
+        out = b.ask({"question": "Let's speak English.", "facts": FACTS})
+        self.assertEqual(out["answer"], "Okay! I'll speak English now.")
+        self.assertNotEqual(out["lang"], "pt")
+        self.assertEqual(b.lang_mode, "en")
+
+    def test_bad_translation_answers_in_english(self):
+        b = self.becky(["Quem é o secretário de cultura?", "Lisa Nandy is a British politician."])
+        b.lang_mode = "pt"
+        out = b.ask({"question": "Who is Lisa Nandy?", "facts": FACTS})
+        self.assertNotEqual(out.get("lang"), "pt")
+        self.assertNotIn("asked_en", out)
+
+    def test_english_mode_untouched(self):
+        b = self.becky(["Canberra."])
+        out = b.ask({"question": "What is the capital of Australia?", "facts": FACTS})
+        self.assertNotEqual(out.get("lang"), "pt")
+        self.assertNotIn(bs.becky_pt.QUESTION_TRANSLATE_SYSTEM, [c[1] for c in self.calls])
+
+
 class PortugueseGuardTests(unittest.TestCase):
     def test_numbers_by_digits(self):
         facts = "From Wikipedia: Pico da Neblina is 2,995.3 metres above sea level."

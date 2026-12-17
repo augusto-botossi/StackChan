@@ -1,0 +1,19 @@
+# Becky's Portuguese voice (Kitsune-TTS "emilia", becky_tts.py) on 127.0.0.1:8093, used by becky-server --tts-url.
+# Install on the tower:
+#   sudo cp ~/becky/becky-tts.service /etc/systemd/system/becky-tts.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now becky-tts
+#   journalctl -u becky-tts -n 20 --no-pager
+[Unit]
+Description=Becky Portuguese voice (Kitsune-TTS)
+After=network-online.target
+
+[Service]
+User=bottos
+WorkingDirectory=/home/bottos/becky
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/bottos/tts/kitsune/venv/bin/python /home/bottos/becky/becky_tts.py --port 8093 --threads 4
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

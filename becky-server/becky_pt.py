@@ -428,6 +428,81 @@ def status_pt(tasks, facts):
     return " ".join(parts)
 
 
+# ---- Language switch (Phase 2, 2026-12-17) ----------------------------------------------------------------------
+# "Let's speak Portuguese" / "Vamos falar português" puts Becky in Portuguese mode, "Let's speak English" / "Vamos
+# falar inglês" back. The module's Whisper is forced to English, so for now the spoken switch arrives in English (it
+# may also turn "Vamos falar inglês" into "Let's speak English"); the Portuguese forms are for typed questions and the
+# Portuguese ASR later. Only a whole request switches: "How do you say cat in Portuguese?" does not.
+SWITCHED_PT = "Tudo bem! Agora eu falo português."
+SWITCHED_EN = "Okay! I'll speak English now."
+_LANG_WORDS = {"pt": r"(?:portuguese|portugues|português|brazilian portuguese|brazilian|portugu[eê]s do brasil)",
+               "en": r"(?:english|ingl[eê]s)"}
+_SWITCH_LEAD = (r"(?:(?:hey |hi |ok |okay |becky |please |so |now |and )*)"
+                r"(?:(?:can|could|shall|will) (?:we|you) (?:please )?|let'?s |let us |i want to |i'd like to |"
+                r"vamos |vamos l[aá] |pode |podemos |quero |você pode |voce pode )?")
+_SWITCH_VERB = (r"(?:speak|talk|switch|change|go|use|answer|reply|falar|fala|fale|conversar|mudar|muda|trocar|troca|"
+                r"responder|responde)")
+
+
+def _switch_rx(lang):
+    w = _LANG_WORDS[lang]
+    return re.compile(r"^" + _SWITCH_LEAD + _SWITCH_VERB + r"(?: back)?(?: (?:to|in|into|para|pro|em))?(?: (?:o|me|with me|comigo))?"
+                      r" " + w + r"(?: (?:now|please|again|agora|por favor|de novo|comigo|with me))*$"
+                      r"|^(?:(?:in|em) )?" + w + r"(?: (?:mode|please|now|agora|por favor))+$"
+                      r"|^(?:modo) " + w + r"$")
+
+
+_SWITCH = {"pt": _switch_rx("pt"), "en": _switch_rx("en")}
+
+
+def language_switch(question):
+    """'pt' or 'en' if the whole question asks Becky to change her language, else None."""
+    q = (question or "").lower().replace("’", "'")
+    q = re.sub(r"[.!?,;:¿¡]+", " ", q)
+    q = " ".join(q.split())
+    for lang in ("pt", "en"):
+        if _SWITCH[lang].match(q):
+            return lang
+    return None
+
+
+# In Portuguese mode an English question (all the module's Whisper can give today) is first translated, then answered
+# on the Portuguese path (ask_pt), so time, calendar, offices, news and radio keep their Portuguese sentences.
+QUESTION_TRANSLATE_SYSTEM = ("You translate one spoken question or request from English into Brazilian Portuguese, "
+                             "as a Brazilian would say it to a voice assistant. Keep the names of people, places, "
+                             "radio stations, songs and bands exactly as they are, and keep every number. Reply with "
+                             "the translation only: one line, no quotes, nothing else.")
+
+
+def parse_question_translation(content, english, why=None, common=None):
+    """The model's Portuguese question, or None: empty, more than one line, a number changed, a name lost, or still
+    English (detect_lang). why: an optional list that gets the reason."""
+    lines = [l.strip().strip('"“”').strip() for l in (content or "").splitlines() if l.strip()]
+    if len(lines) != 1:
+        if why is not None:
+            why.append("lines(%d)" % len(lines))
+        return None
+    pt = lines[0]
+    digits = lambda t: sorted(re.findall(r"\d+", t.replace(".", "").replace(",", "")))
+    if digits(english) != digits(pt):
+        if why is not None:
+            why.append("numbers_differ")
+        return None
+    lost = missing_names(english, pt, common)
+    if lost:
+        if why is not None:
+            why.append("name_missing(%s)" % ",".join(lost))
+        return None
+    # short commands have few known words ("Coloca bossa nova." looks English to detect_lang): a translation the
+    # Portuguese radio or task rules recognise counts as Portuguese too (unless it is the English text unchanged)
+    recognised = fold(pt) != fold(english) and (is_radio(pt) or task_route(pt) is not None)
+    if detect_lang(pt) != "pt" and not recognised:
+        if why is not None:
+            why.append("not_portuguese(%s)" % pt)
+        return None
+    return pt
+
+
 NO_NEWS_PT = "Ainda não tenho notícias."
 NEWS_TRANSLATE_SYSTEM = ("You translate English news headlines into Brazilian Portuguese. Keep names as they are. "
                          "Reply with exactly one translated headline per line, in the same order, with no numbers, "
