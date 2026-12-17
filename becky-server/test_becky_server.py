@@ -1041,5 +1041,40 @@ class PortugueseStep2Tests(unittest.TestCase):
         self.assertEqual(out["action"]["type"], "radio_play")
         self.assertEqual(R.asked, ["play some bossa nova"])
 
+    def _news_pt_file(self, fetched):
+        import os
+        path = os.path.join(self.dir, "news_pt.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("# fetched %s\n# source https://feeds.bbci.co.uk/portuguese/rss.xml\n"
+                    "A próxima líder da Coreia do Norte?\n'Vingadores' agrada fãs, diz crítica\n" % fetched)
+        self.tasks.news_pt_path = path
+
+    def test_news_from_bbc_brasil(self):
+        self._news_pt_file("2026-12-16 07:00")
+        FakeOllama.last_body = None
+        out = self.ask("Quais são as notícias de hoje?")
+        self.assertEqual(out["answer"], "Estas são as principais manchetes da BBC News Brasil. "
+                                        "Primeira: A próxima líder da Coreia do Norte? Segunda: Vingadores agrada fãs, "
+                                        "diz crítica.")
+        self.assertEqual(out["news_source"], "pt")
+        self.assertIsNone(FakeOllama.last_body)          # no model call
+        self.assertEqual(self.ask("What are the headlines?")["answer"],   # English unchanged
+                         "Here are the top headlines from BBC News. First: First headline. Second: Second headline.")
+
+    def test_stale_bbc_brasil_falls_back_to_translation(self):
+        self._news_pt_file("2026-12-15 08:00")           # 25 hours old
+        FakeOllama.reply = "Primeira manchete\nSegunda manchete"
+        out = self.ask("Quais são as notícias de hoje?")
+        self.assertEqual(out["news_source"], "en")
+        self.assertIn("traduzidas do inglês. Primeira: Primeira manchete.", out["answer"])
+
+    def test_stale_bbc_brasil_without_english_file(self):
+        import os
+        self._news_pt_file("2026-12-15 08:00")
+        os.remove(self.tasks.news_path)
+        out = self.ask("Quais são as notícias de hoje?")
+        self.assertTrue(out["answer"].startswith("Minhas notícias têm cerca de 25 horas. Estas são as principais "
+                                                 "manchetes da BBC News Brasil."))
+
     def test_english_unchanged(self):
         self.assertEqual(self.ask("What time is it?")["answer"], "It is 9:00 AM.")

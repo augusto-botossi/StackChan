@@ -287,6 +287,46 @@ class FetchNewsTests(unittest.TestCase):
         self.assertEqual(fn.checked_translation("Chuva forte atinge 3 cidades", "m", "http://127.0.0.1:9")[1], False)
 
 
+class FetchNewsPtTests(unittest.TestCase):
+    """v0.4 (2026-12-17): the BBC News Brasil feed, read without translation."""
+    RSS_PT = """<?xml version="1.0" encoding="UTF-8"?><rss><channel><title>BBC Brasil</title>
+<item><title><![CDATA[Mais antiga]]></title><pubDate>Tue, 15 Dec 2026 08:00:00 GMT</pubDate></item>
+<item><title><![CDATA[Do meio]]></title><pubDate>Wed, 16 Dec 2026 19:10:41 GMT</pubDate></item>
+<item><title><![CDATA[A mais nova]]></title><pubDate>Thu, 17 Dec 2026 01:24:04 GMT</pubDate></item>
+<item><title><![CDATA[Sem data]]></title></item>
+</channel></rss>""".encode("utf-8")
+
+    def test_newest_first_and_age(self):
+        from datetime import datetime, timezone
+        now = datetime(2026, 12, 17, 6, 0, tzinfo=timezone.utc)
+        self.assertEqual(fn.parse_titles(self.RSS_PT, 10), ["Mais antiga", "Do meio", "A mais nova", "Sem data"])
+        self.assertEqual(fn.parse_titles(self.RSS_PT, 10, newest_first=True, now=now),
+                         ["A mais nova", "Do meio", "Mais antiga", "Sem data"])
+        self.assertEqual(fn.parse_titles(self.RSS_PT, 10, newest_first=True, max_age_h=36, now=now),
+                         ["A mais nova", "Do meio", "Sem data"])
+        self.assertEqual(fn.parse_titles(self.RSS_PT, 2, newest_first=True, now=now), ["A mais nova", "Do meio"])
+
+    def test_audio_items_and_sensitive_words(self):
+        self.assertTrue(fn.is_media_item("Em áudio | 'Comecei a usar cetamina aos 14 anos'"))
+        self.assertFalse(fn.is_media_item("A próxima líder da Coreia do Norte?"))
+        self.assertTrue(fn.is_sensitive("'Como o homem acusado de me estuprar pode afirmar que consenti?'"))
+        self.assertTrue(fn.is_sensitive("Aumento de suicídios entre jovens"))
+        self.assertTrue(fn.is_sensitive("Man charged with rape"))
+        self.assertFalse(fn.is_sensitive("Fim da escala 6x1: o que muda"))
+        self.assertFalse(fn.is_sensitive("Grapes harvest begins"))      # 'rape' only as a whole word
+
+    def test_second_news_file(self):
+        import tempfile, os
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, "news_pt.txt")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("# fetched 2026-11-16 08:00\n# source https://feeds.bbci.co.uk/portuguese/rss.xml\nNotícia um\n")
+        t = make_tasks(MONDAY_1430, news_text="# fetched 2026-11-16 08:00\nFirst story\n")
+        lines, credit, age_h = t.headline_items(p)
+        self.assertEqual((lines, credit), (["Notícia um"], " from BBC News"))
+        self.assertEqual(t.headline_items()[0], ["First story"])
+
+
 class FetchNewsMainTests(unittest.TestCase):
     """Run fetch_news.main() against a fake feed and a fake Ollama."""
 

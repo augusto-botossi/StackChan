@@ -1070,15 +1070,27 @@ class Becky:
         return finish(result)
 
     def news_pt(self, base):
-        """The headlines in Portuguese: the English lines from the news file, translated by the model in one call.
-        If the model is loading, fails, or returns a different number of lines, the English lines are read."""
+        """The headlines in Portuguese (2026-12-17): the Portuguese news file (BBC News Brasil, --news-pt) when it is
+        fresh, read as written. Otherwise the English lines from the news file, translated by the model in one call;
+        if the model is loading, fails, returns a different number of lines, changes a number or loses a name, the
+        English lines are read. A stale Portuguese file is still read (with its age) when there is no English file."""
         P = becky_pt
-        items = self.tasks.headline_items()
+        count, max_age = self.tasks.news_count, self.tasks.news_max_age_h
+        pt_items = self.tasks.headline_items(self.tasks.news_pt_path) if self.tasks.news_pt_path else None
+        items = None
+        if pt_items is None or pt_items[2] > max_age:
+            items = self.tasks.headline_items()
+        if pt_items is not None and items is None:
+            lines, credit, age_h = pt_items
+            r = dict(base, skill="news", answer=P.news_native_pt(lines[:count], credit, age_h, max_age),
+                     news_source="pt", guard=[])
+            r["ms"] = {"model": 0}
+            return r
         if items is None:
             return dict(base, skill="news", answer=P.NO_NEWS_PT)
         lines, credit, age_h = items
         lines = lines[:self.tasks.news_count]
-        translated, raw, ms = None, "", 0
+        translated, raw, ms, why = None, "", 0, []
         if not self.warming:
             try:
                 with self.model_lock:
@@ -1087,11 +1099,12 @@ class Becky:
                                            num_predict=60 * len(lines) + 40, timeout=min(self.timeout, 40))
                     ms = int((time.time() - t1) * 1000)
                 raw = (resp.get("message") or {}).get("content", "")
-                translated = P.parse_translation(raw, len(lines), lines)
+                translated = P.parse_translation(raw, len(lines), lines, why)
             except Exception as exc:
                 print("[pt news] translation failed: %s: %s" % (type(exc).__name__, exc), file=sys.stderr)
         text = P.news_pt(lines, credit, age_h, self.tasks.news_max_age_h, translated)
-        r = dict(base, skill="news", answer=text, raw=raw, guard=[] if translated else ["news_untranslated"])
+        r = dict(base, skill="news", answer=text, raw=raw, news_source="en",
+                 guard=[] if translated else ["news_untranslated"] + why)
         r["ms"] = {"model": ms}
         if translated:
             r["model"] = self.model
@@ -1256,6 +1269,9 @@ def main():
     ap.add_argument("--timeout", type=int, default=30)
     ap.add_argument("--calendar", default="~/becky/calendar.txt", help="calendar text file")
     ap.add_argument("--news", default="~/becky/news.txt", help="headlines text file (fetch_news.py)")
+    ap.add_argument("--news-pt", default="~/becky/news_pt.txt",
+                    help="Portuguese headlines file (BBC News Brasil, fetch_news.py --no-translate); if it is missing "
+                         "or stale, the English headlines are translated")
     ap.add_argument("--news-count", type=int, default=5, help="how many headlines are read out")
     ap.add_argument("--tz", default="Europe/Berlin", help="time zone for time/date/calendar")
     ap.add_argument("--clock", type=int, choices=(12, 24), default=12, help="how times are spoken")
@@ -1338,7 +1354,7 @@ def main():
 
     tasks = None
     if not args.no_tasks and becky_tasks is not None:
-        tasks = becky_tasks.Tasks(calendar_path=args.calendar, news_path=args.news,
+        tasks = becky_tasks.Tasks(calendar_path=args.calendar, news_path=args.news, news_pt_path=args.news_pt,
                                   tz=args.tz, clock=args.clock, news_count=args.news_count,
                                   labels={"temperature": temperature_label,
                                           "humidity": humidity_label, "co2": co2_label})
