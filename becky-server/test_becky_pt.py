@@ -196,3 +196,7 @@ class Step2RoutingTests(unittest.TestCase):
                             "Destino: superprodução preguiçosa agrada, diz crítica. Segunda: Copo d'água custa R$ 5.")
         self.assertTrue(P.news_native_pt(["Um"], "", 20, 12).startswith(
             "Minhas notícias têm cerca de 20 horas. Estas são as principais manchetes. Primeira: Um."))
+
+    def test_news_native_pt_dw(self):
+        self.assertEqual(P.news_native_pt(["Notícia"], " from DW", 1, 12),
+                         "Estas são as principais manchetes da DW Brasil. Primeira: Notícia.")

@@ -244,6 +244,8 @@ class Tasks:
                 if line.startswith("#"):
                     if re.match(r"#\s*source\s+\S*(bbc\.co\.uk|bbci\.co\.uk|bbc\.com)", line, re.I):
                         credit = " from BBC News"      # the BBC's terms ask for credit when its feeds are used
+                    elif re.match(r"#\s*source\s+\S*dw\.com", line, re.I):
+                        credit = " from DW"            # Deutsche Welle (2026-12-17: DW Brasil for Portuguese)
                     m = re.match(r"#\s*fetched\s+(\d{4}-\d{2}-\d{2})[ T](\d{1,2}):(\d{2})", line)
                     if m:
                         d, hh, mm = m.groups()
