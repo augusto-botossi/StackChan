@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""
+becky_speech.py - Becky's own voice for Portuguese answers (Phase 2, speaking; 2026-12-17).
+
+The brain server answers a Portuguese question on /ask_text as before (plain text, for the caption) and adds the
+header "X-Becky-Speech: pt". At that moment Speech.start() begins synthesising the answer, sentence by sentence,
+through the local TTS service (becky_tts.py, Kitsune-TTS voice "emilia", 127.0.0.1:8093). The device then opens
+GET /speech/stream and receives raw 16 kHz mono 16-bit PCM (the same format as /radio/stream) while the later
+sentences are still being made, so she starts speaking after the first sentence, not after the whole answer.
+
+Only one answer is kept: a new start() cancels the previous one. A job that nobody streams is dropped after
+max_age_s. Standard library only (the server's Python does not need torch); the TTS service runs in its own venv.
+"""
+import json
+import queue
+import re
+import sys
+import threading
+import time
+import urllib.request
+
+SAMPLE_RATE = 16000          # what the device's player expects (the radio format)
+BYTES_PER_SEC = SAMPLE_RATE * 2
+
+
+def _silence(ms):
+    return b"\x00\x00" * (SAMPLE_RATE * ms // 1000)
+
+
+def split_chunks(text, max_chars=160, first_max=60, first_min=15):
+    """Sentences to synthesise one at a time. A sentence longer than max_chars is cut once more at a comma near its
+    middle (each request stays short). The FIRST piece decides when she starts talking, so a first sentence longer
+    than first_max is cut at its earliest comma that leaves first_min characters on both sides ("Segundo a Wikipédia,"
+    | "em junho de 2026, ..."); the 150 ms gap falls where the comma pause is anyway. Numbers like 97.956 or 2.995,3
+    have no space after the point or comma, so they are never cut."""
+    text = re.sub(r"\s+", " ", (text or "").strip())
+    if not text:
+        return []
+    parts = [p.strip() for p in re.split(r"(?<=[.!?…])\s+", text) if p.strip()]
+    out = []
+    for p in parts:
+        while len(p) > max_chars:
+            commas = [m.end() for m in re.finditer(r",\s", p)]
+            if not commas:
+                break
+            mid = len(p) / 2.0
+            cut = min(commas, key=lambda c: abs(c - mid))
+            if cut < 20 or len(p) - cut < 20:
+                break
+            out.append(p[:cut].strip())
+            p = p[cut:].strip()
+        out.append(p)
+    if out and len(out[0]) > first_max:
+        head = out[0]
+        for m in re.finditer(r",\s", head):
+            if m.end() >= first_min and len(head) - m.end() >= first_min:
+                out[0:1] = [head[:m.end()].strip(), head[m.end():].strip()]
+                break
+    return out
+
+
+class SpeechJob:
+    def __init__(self, job_id, text, chunks):
+        self.id = job_id
+        self.text = text
+        self.chunks = chunks
+        self.t0 = time.time()
+        self.q = queue.Queue()           # PCM bytes per chunk, then None
+        self.cancel = threading.Event()
+        self.streamed = False
+        self.synth_ms = []               # time each chunk took to make
+        self.audio_ms = 0
+        self.first_ready_ms = None       # from start() to the first chunk being ready
+        self.error = None
+
+
+class Speech:
+    """url: the TTS service (http://127.0.0.1:8093). synth: optional function text -> PCM bytes (tests)."""
+
+    def __init__(self, url="http://127.0.0.1:8093", synth=None, timeout=20.0, gap_ms=150, lead_ms=60,
+                 max_age_s=60.0, health_ttl_s=10.0, log=None):
+        self.url = (url or "").rstrip("/")
+        self.synth = synth or self._http_synth
+        self.timeout = timeout           # longest wait for one sentence
+        self.gap_ms = gap_ms             # silence between sentences
+        self.lead_ms = lead_ms           # silence before the first sentence (the codec switching on)
+        self.max_age_s = max_age_s
+        self.health_ttl_s = health_ttl_s
+        self.log = log or (lambda m: print("[speech] %s" % m, file=sys.stderr))
+        self._lock = threading.Lock()
+        self._job = None
+        self._next_id = 1
+        self._health = (0.0, False)      # (checked at, ok)
+
+    # -- the TTS service ------------------------------------------------------------------------------------
+    def _http_synth(self, text):
+        body = json.dumps({"text": text}).encode("utf-8")
+        req = urllib.request.Request(self.url + "/synth", data=body, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            return r.read()
+
+    def available(self):
+        """True if the TTS service answered /health recently (cached, so /ask_text is not slowed down)."""
+        checked, ok = self._health
+        if time.time() - checked < self.health_ttl_s:
+            return ok
+        if self.synth != self._http_synth:
+            ok = True                    # a test synth function is always there
+        else:
+            try:
+                with urllib.request.urlopen(self.url + "/health", timeout=0.5) as r:
+                    ok = r.status == 200
+            except Exception:
+                ok = False
+            if not ok:
+                self.log("TTS service at %s not reachable - Portuguese answers go to the module's voice" % self.url)
+        self._health = (time.time(), ok)
+        return ok
+
+    # -- jobs ----------------------------------------------------------------------------------------------
+    def start(self, text):
+        """Begin making the audio for this answer; cancels the one before. Returns the job, or None if empty."""
+        chunks = split_chunks(text)
+        if not chunks:
+            return None
+        with self._lock:
+            if self._job is not None:
+                self._job.cancel.set()
+            job = SpeechJob(self._next_id, text, chunks)
+            self._next_id += 1
+            self._job = job
+        threading.Thread(target=self._work, args=(job,), daemon=True).start()
+        return job
+
+    def _work(self, job):
+        try:
+            for chunk in job.chunks:
+                if job.cancel.is_set():
+                    break
+                t = time.time()
+                pcm = self.synth(chunk)
+                job.synth_ms.append(int((time.time() - t) * 1000))
+                if len(pcm) % 2:
+                    pcm = pcm[:-1]
+                job.audio_ms += len(pcm) * 1000 // BYTES_PER_SEC
+                if job.first_ready_ms is None:
+                    job.first_ready_ms = int((time.time() - job.t0) * 1000)
+                job.q.put(pcm)
+        except Exception as exc:
+            job.error = "%s: %s" % (type(exc).__name__, exc)
+            self.log("job %d: synthesis failed after %d of %d sentences: %s"
+                     % (job.id, len(job.synth_ms), len(job.chunks), job.error))
+        finally:
+            job.q.put(None)
+        if not job.cancel.is_set() and job.synth_ms:
+            total = sum(job.synth_ms)
+            self.log("job %d: %d sentences, %.1f s of audio made in %.1f s (%.1fx real time), first ready after %d ms"
+                     % (job.id, len(job.synth_ms), job.audio_ms / 1000.0, total / 1000.0,
+                        job.audio_ms / max(total, 1), job.first_ready_ms or 0))
+
+    def take(self):
+        """The current job for one stream (each job is streamed once), or None."""
+        with self._lock:
+            job = self._job
+            if job is None or job.streamed or job.cancel.is_set():
+                return None
+            if time.time() - job.t0 > self.max_age_s:
+                job.cancel.set()
+                self._job = None
+                return None
+            job.streamed = True
+            return job
+
+    def stream(self, job, write):
+        """Writes the job's PCM as each sentence becomes ready. Returns the number of audio bytes written.
+        If the listener goes away (touch on the device), the rest of the job is cancelled."""
+        t_open = time.time()
+        sent = 0
+        first = True
+        try:
+            write(_silence(self.lead_ms))
+            while True:
+                try:
+                    pcm = job.q.get(timeout=self.timeout)
+                except queue.Empty:
+                    self.log("job %d: no audio for %.0f s - ending the stream" % (job.id, self.timeout))
+                    break
+                if pcm is None:
+                    break
+                if not first:
+                    write(_silence(self.gap_ms))
+                write(pcm)
+                sent += len(pcm)
+                first = False
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            job.cancel.set()
+            self.log("job %d: the device stopped listening" % job.id)
+        self.log("job %d streamed: %.1f s of speech in %.1f s (stream opened %d ms after the answer)"
+                 % (job.id, sent / float(BYTES_PER_SEC), time.time() - t_open, int((t_open - job.t0) * 1000)))
+        return sent

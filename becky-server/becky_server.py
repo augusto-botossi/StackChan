@@ -53,6 +53,10 @@ try:
     import becky_pt
 except ImportError:      # Portuguese is off without becky_pt.py (every question then takes the English path)
     becky_pt = None
+try:
+    import becky_speech
+except ImportError:      # Becky's own Portuguese voice is off without becky_speech.py (the module's voice reads it)
+    becky_speech = None
 
 # ----------------------------------------------------------------------------
 # Settings
@@ -625,6 +629,8 @@ class Becky:
         self.warming = False             # True while the model is still being loaded at start-up
         self.model_lock = threading.Lock()   # one question at a time
         self.log_lock = threading.Lock()
+        self.speech = None               # --tts-url: becky_speech.Speech, Becky's own voice for Portuguese answers
+        self.lang_mode = "en"            # "pt" after "Let's speak Portuguese" (kept in memory: a restart is English)
 
     # -- Model server: Ollama /api/chat or an OpenAI-compatible /v1/chat/completions ---------------------
     # Fields sent with each OpenAI-style request to turn thinking off (--openai-nothink). Qwen3.x on llama-server
@@ -731,10 +737,30 @@ class Becky:
         if not question:
             return {"ok": False, "answer": "I did not hear a question.", "error": "empty question"}
 
+        # "Let's speak Portuguese" / "Let's speak English" (Phase 2, 2026-12-17): Becky's answer language
+        switch = becky_pt.language_switch(question) if becky_pt is not None else None
+        if switch:
+            self.lang_mode = switch
+            result = {"ok": True, "question": question, "lang": switch, "facts": "", "model": None, "skill": "language",
+                      "answer": becky_pt.SWITCHED_PT if switch == "pt" else becky_pt.SWITCHED_EN, "raw": "", "guard": [],
+                      "ms": {"total": int((time.time() - t0) * 1000)}}
+            print("[lang] mode -> %s (%r)" % (switch, question), file=sys.stderr)
+            self.write_log(result)
+            return result
+
         # Portuguese (detected from the words, or sent by the device as "lang"): its own path (Phase 1, 2026-12-16)
         lang = payload.get("lang") or (becky_pt.detect_lang(question) if becky_pt is not None else "en")
         if lang == "pt" and becky_pt is not None:
             return self.ask_pt(question, facts, t0)
+
+        # Portuguese mode with an English question (the module's Whisper hears English only): translate, then ask_pt.
+        # If the translation fails a check, the question is answered in English as usual (reason in the stderr log).
+        if self.lang_mode == "pt" and becky_pt is not None and not payload.get("lang"):
+            pt_q, ms, why = self.translate_question(question)
+            if pt_q:
+                print("[lang] %r -> %r (%d ms)" % (question, pt_q, ms), file=sys.stderr)
+                return self.ask_pt(pt_q, facts, t0, asked_en=question, translate_ms=ms)
+            print("[lang] not translated %r: %s" % (question, why), file=sys.stderr)
 
         # radio commands (play / stop / volume) are answered by code; the result carries an "action"
         if self.radio is not None:
@@ -927,7 +953,23 @@ class Becky:
         self.write_log(result)
         return result
 
-    def ask_pt(self, question, facts, t0):
+    def translate_question(self, question):
+        """English question -> (Portuguese question or None, model ms, reasons)."""
+        why = []
+        if self.warming:
+            return None, 0, ["warming"]
+        try:
+            with self.model_lock:
+                t1 = time.time()
+                resp = self.call_model(question, system=becky_pt.QUESTION_TRANSLATE_SYSTEM, num_predict=60,
+                                       timeout=min(self.timeout, 15))
+                ms = int((time.time() - t1) * 1000)
+        except Exception as exc:
+            return None, 0, ["error(%s)" % type(exc).__name__]
+        raw = (resp.get("message") or {}).get("content", "")
+        return becky_pt.parse_question_translation(raw, question, why), ms, why
+
+    def ask_pt(self, question, facts, t0, asked_en=None, translate_ms=None):
         """A Portuguese question. Order: office holders / populations (code, English infobox first, then the
         Portuguese one) -> open questions (model alone) -> Wikipedia (Portuguese, then English for names) -> sensor
         facts -> the model alone for other knowledge questions. The answer is asked for in Portuguese (ANSWER_SUFFIX);
@@ -942,6 +984,9 @@ class Becky:
             return result
 
         base = {"ok": True, "question": question, "lang": "pt", "facts": "", "model": None, "raw": "", "guard": []}
+        if asked_en:                     # Portuguese mode: the English question as heard, and the translation time
+            base["asked_en"] = asked_en
+            base["translate_ms"] = translate_ms
 
         # step 2: radio and tasks in Portuguese, answered by code (the news headlines are translated by the model)
         if self.radio is not None and P.is_radio(question):
@@ -1161,6 +1206,9 @@ def make_handler(becky):
             if self.path.split("?")[0] == "/radio/stream":
                 self._radio_stream()
                 return
+            if self.path.split("?")[0] == "/speech/stream":
+                self._speech_stream()
+                return
             if self.path.split("?")[0] == "/health":
                 self._send(200, json.dumps({"ok": True, "model": becky.model, "warming": becky.warming,
                                             "ollama_reachable": becky.ollama_reachable()}))
@@ -1203,6 +1251,26 @@ def make_handler(becky):
                   % (secs, sent[0] // 1024, sent[0] / 1024.0 / secs), file=sys.stderr)
             self.close_connection = True
 
+        def _speech_stream(self):
+            """Raw 16 kHz mono 16-bit PCM of the last Portuguese answer in Becky's own voice (becky_speech), sent
+            sentence by sentence as the TTS service makes them; the stream ends with the answer."""
+            speech = becky.speech
+            job = speech.take() if speech is not None else None
+            if job is None:
+                self._send(404, json.dumps({"error": "no speech waiting"}))
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+            speech.stream(job, self.wfile.write)
+            self.close_connection = True
+
         def do_POST(self):
             path = self.path.split("?")[0]
             if path not in ("/ask", "/ask_text"):
@@ -1218,8 +1286,14 @@ def make_handler(becky):
             if path == "/ask_text":
                 # the firmware reads plain text; an action (radio) travels in a header: X-Becky-Action: radio_play
                 action = result.get("action") or {}
-                extra = {"X-Becky-Action": action["type"]} if action.get("type") else None
-                self._send(200, result["answer"], "text/plain; charset=utf-8", extra)
+                extra = {"X-Becky-Action": action["type"]} if action.get("type") else {}
+                # Portuguese answers in Becky's own voice (Phase 2): "X-Becky-Speech: pt" tells the device to play
+                # GET /speech/stream instead of sending the text to MeloTTS; the audio is being made from now on.
+                # Without the header (TTS service down, or --tts-url not set) the module reads the text as before.
+                if (result.get("lang") == "pt" and becky.speech is not None and result.get("answer")
+                        and becky.speech.available() and becky.speech.start(result["answer"]) is not None):
+                    extra["X-Becky-Speech"] = "pt"
+                self._send(200, result["answer"], "text/plain; charset=utf-8", extra or None)
             else:
                 self._send(200, json.dumps(result, ensure_ascii=False))
 
@@ -1310,6 +1384,10 @@ def main():
     ap.add_argument("--no-geolocate", action="store_true", help="never look up the position from the public IP")
     ap.add_argument("--radio-gain", type=float, default=1.2,
                     help="linear volume factor for the radio stream (1.0 = unchanged, with a limiter against clipping)")
+    ap.add_argument("--tts-url", default="", metavar="URL",
+                    help="Becky's own voice for Portuguese answers: the TTS service (becky_tts.py), e.g. "
+                         "http://127.0.0.1:8093; answers on /ask_text then carry X-Becky-Speech: pt and the audio "
+                         "comes from GET /speech/stream; default: off (the module's MeloTTS reads them)")
     ap.add_argument("--log", default="becky_server_log.jsonl")
     ap.add_argument("--no-warmup", action="store_true")
     args = ap.parse_args()
@@ -1374,6 +1452,13 @@ def main():
         wiki.answer_ok = can_retry_open
     if wiki is not None and args.wiki_cross_check:
         becky.cross_check = True
+    if args.tts_url:
+        if becky_speech is None:
+            print("note: becky_speech.py not found next to the server - Portuguese answers use the module's voice")
+        else:
+            becky.speech = becky_speech.Speech(args.tts_url)
+            print("Portuguese voice: %s (%s)" % (args.tts_url, "reachable" if becky.speech.available() else
+                                                 "NOT reachable yet - checked again on each Portuguese answer"))
     if wiki is not None and args.wiki_fulltext:
         wiki.chooser = becky.choose_article
     httpd = serve(becky, args.host, args.port)

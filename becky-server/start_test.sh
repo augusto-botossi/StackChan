@@ -1,7 +1,7 @@
 #!/bin/bash
 # start_test.sh - run a TEST Becky from ~/becky-test on port 8091, with the same options as the live service.
 # The live service (port 8090, ~/becky) is not touched. Stop the test with: tmux kill-session -t beckytest
-# Usage (on the tower):  bash ~/becky-test/start_test.sh
+# Usage (on the tower):  bash ~/becky-test/start_test.sh [extra server options, e.g. --tts-url http://127.0.0.1:8093]
 set -e
 UNIT=/etc/systemd/system/becky-server.service
 CMD=$(python3 - "$UNIT" <<'EOF'
@@ -14,10 +14,12 @@ line = re.sub(r"--log\s+\S+", "", line) + " --log /home/bottos/becky-test/becky_
 print(re.sub(r"\s+", " ", line).strip())
 EOF
 )
+[ $# -gt 0 ] && CMD="$CMD $*"     # extra options for the test only (e.g. a new feature not in the live unit yet)
 echo "test command: $CMD"
 tmux kill-session -t beckytest 2>/dev/null || true
 cd ~/becky-test
 touch ~/becky/.stay_on
+rm -f ~/becky-test/test_server.out     # else the wait below can find "model loaded" from the last run
 tmux new-session -d -s beckytest "PYTHONUNBUFFERED=1 $CMD 2>&1 | tee ~/becky-test/test_server.out"
 echo "started; waiting for the warm-up ..."
 for i in $(seq 1 60); do

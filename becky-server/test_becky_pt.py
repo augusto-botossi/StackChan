@@ -82,9 +82,6 @@ class TopicTests(unittest.TestCase):
         self.assertEqual(P.localize_passage("Tem 30,12 km squared de área."), "Tem 30,12 km quadrados de área.")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class Step2RoutingTests(unittest.TestCase):
     """Phase 1 step 2 (2026-12-16): Portuguese task and radio questions."""
@@ -200,3 +197,60 @@ class Step2RoutingTests(unittest.TestCase):
     def test_news_native_pt_dw(self):
         self.assertEqual(P.news_native_pt(["Notícia"], " from DW", 1, 12),
                          "Estas são as principais manchetes da DW Brasil. Primeira: Notícia.")
+
+
+class LanguageSwitchTests(unittest.TestCase):
+    """Phase 2 (2026-12-17): "Let's speak Portuguese" / "Let's speak English"."""
+
+    def test_to_portuguese(self):
+        for q in ("Let's speak Portuguese.", "let's speak portuguese", "Lets speak Portuguese!", "Speak Portuguese.",
+                  "Can we speak Portuguese?", "Could you speak Portuguese, please?", "Switch to Portuguese.",
+                  "Hey Becky, let's talk in Portuguese.", "Portuguese please.", "In Portuguese, please.",
+                  "Vamos falar português.", "Fala português comigo.", "Pode falar em português?", "Modo português",
+                  "Let’s speak Brazilian Portuguese."):
+            self.assertEqual(P.language_switch(q), "pt", q)
+
+    def test_to_english(self):
+        for q in ("Let's speak English.", "Speak English, please.", "Switch back to English.", "Vamos falar inglês.",
+                  "Fala inglês.", "English please.", "Can you speak English again?"):
+            self.assertEqual(P.language_switch(q), "en", q)
+
+    def test_not_a_switch(self):
+        for q in ("How do you say cat in Portuguese?", "Who speaks Portuguese?", "What is Portuguese?",
+                  "Which countries speak Portuguese?", "Do you speak Portuguese well?", "Play some Portuguese music.",
+                  "Translate hello into Portuguese.", "Qual é a língua oficial do Brasil?", "What time is it?",
+                  "Is English hard to learn?", "Where is Portugal?", ""):
+            self.assertIsNone(P.language_switch(q), q)
+
+
+class QuestionTranslationTests(unittest.TestCase):
+    def test_good(self):
+        self.assertEqual(P.parse_question_translation("Qual é a capital da Austrália?", "What is the capital of Australia?"),
+                         "Qual é a capital da Austrália?")
+        self.assertEqual(P.parse_question_translation('"Quem é o prefeito de Friedrichsdorf?"',
+                                                      "Who is the mayor of Friedrichsdorf?"),
+                         "Quem é o prefeito de Friedrichsdorf?")
+
+    def test_name_lost(self):
+        why = []
+        self.assertIsNone(P.parse_question_translation("Quem é o secretário de cultura?", "Who is Lisa Nandy?", why))
+        self.assertTrue(why and why[0].startswith("name_missing"))
+
+    def test_number_changed(self):
+        why = []
+        self.assertIsNone(P.parse_question_translation("Quanto é 27 vezes 15?", "What is 27 times 14?", why))
+        self.assertEqual(why, ["numbers_differ"])
+
+    def test_short_radio_command(self):
+        self.assertEqual(P.parse_question_translation("Coloca bossa nova.", "Play some bossa nova."), "Coloca bossa nova.")
+
+    def test_still_english_or_chatty(self):
+        self.assertIsNone(P.parse_question_translation("What is the capital of Australia?",
+                                                       "What is the capital of Australia?"))
+        self.assertIsNone(P.parse_question_translation("Aqui está:\nQual é a capital da Austrália?",
+                                                       "What is the capital of Australia?"))
+        self.assertIsNone(P.parse_question_translation("", "What time is it?"))
+
+
+if __name__ == "__main__":
+    unittest.main()
