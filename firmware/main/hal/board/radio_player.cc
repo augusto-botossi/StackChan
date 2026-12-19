@@ -19,6 +19,7 @@
 #include <freertos/task.h>
 #include <freertos/idf_additions.h>
 #include <freertos/stream_buffer.h>
+#include <freertos/semphr.h>
 
 #include <algorithm>
 #include <atomic>
@@ -64,6 +65,8 @@ std::atomic<uint32_t> g_underruns{0};    // times the player found the buffer em
 wifi_ps_type_t g_old_ps = WIFI_PS_MIN_MODEM;
 StreamBufferHandle_t g_buf = nullptr;
 std::function<void()> g_on_stopped;
+int g_play_volume = 0;  // set by StartPlayer (the speaker volume used while playing)
+int g_user_volume = 0;  // the user's volume, for the log
 
 inline int64_t NowMs()
 {
@@ -77,8 +80,56 @@ int WifiRssi()
     return esp_wifi_sta_get_ap_info(&ap) == ESP_OK ? ap.rssi : 0;
 }
 
+// The player's tasks are created once, with their stacks in PSRAM, and never deleted; each start wakes them up.
+// Internal RAM is scarce while the speaker runs (2026-12-19: lowest free 14.2 KB right when Becky's own voice started
+// after an upload, with 17 KB of these stacks created per playback); the Wi-Fi/lwIP buffers need it. Same pattern as
+// mic_rec. A task with a PSRAM stack must never touch flash, not even to READ it (assert in cache_utils.c,
+// esp_task_stack_is_sane_cache_disabled; crash seen 2026-12-19): getSpeakerVolume()/setSpeakerVolume() use NVS, so
+// they run in StartPlayer()/WaitCuePlay() on the caller's task. The callbacks only set flags.
+struct Worker {
+    const char* name;
+    uint32_t stack_bytes;
+    UBaseType_t priority;
+    void (*run)();
+    TaskHandle_t task      = nullptr;
+    SemaphoreHandle_t go   = nullptr;
+};
+
+void WorkerLoop(void* arg)
+{
+    auto* w = static_cast<Worker*>(arg);
+    for (;;) {
+        if (xSemaphoreTake(w->go, portMAX_DELAY) == pdTRUE) w->run();
+    }
+}
+
+// Creates the worker's task the first time; true if it exists.
+bool WorkerEnsure(Worker& w)
+{
+    if (w.task) return true;
+    if (!w.go) w.go = xSemaphoreCreateBinary();
+    if (!w.go) return false;
+    if (xTaskCreateWithCaps(WorkerLoop, w.name, w.stack_bytes, &w, w.priority, &w.task, MALLOC_CAP_SPIRAM) != pdPASS) {
+        w.task = nullptr;
+        ESP_LOGE(TAG, "could not create task %s (%u bytes of PSRAM stack)", w.name, (unsigned)w.stack_bytes);
+        return false;
+    }
+    return true;
+}
+
+void WorkerGo(Worker& w)
+{
+    xSemaphoreGive(w.go);
+}
+
+// Bytes of stack never touched so far (diagnostics: how much headroom each stack has).
+unsigned WorkerStackFree(const Worker& w)
+{
+    return w.task ? (unsigned)uxTaskGetStackHighWaterMark(w.task) : 0;
+}
+
 // Reads the Dell's stream and pushes it into the stream buffer. Reconnects a few times when the stream drops.
-void ReaderTask(void*)
+void ReaderRun()
 {
     std::vector<uint8_t> chunk(kChunkBytes);
     int fails = 0;
@@ -153,11 +204,10 @@ void ReaderTask(void*)
         vTaskDelay(pdMS_TO_TICKS(2000));
     }
     g_reader_done = true;
-    vTaskDelete(nullptr);
 }
 
 // Touch on the screen or the head sensor ends the music. The screen is polled; the head comes as a signal.
-void WatcherTask(void*)
+void WatcherRun()
 {
     // Ignore a touch that is still going on when the music starts (the finger that woke her up).
     vTaskDelay(pdMS_TO_TICKS(1500));
@@ -175,10 +225,15 @@ void WatcherTask(void*)
         vTaskDelay(pdMS_TO_TICKS(50));
     }
     g_watcher_done = true;
-    vTaskDelete(nullptr);
 }
 
-void PlayerTask(void*)
+Worker g_reader_worker  = {"radio_rx", 8192, 2, ReaderRun};
+Worker g_watcher_worker = {"radio_touch", 3072, 1, WatcherRun};
+
+void PlayerRun();
+Worker g_player_worker  = {"radio_play", 6144, 3, PlayerRun};
+
+void PlayerRun()
 {
     auto* codec = Board::GetInstance().GetAudioCodec();
     auto head_connection = GetHAL().onHeadPetGesture.connect([](HeadPetGesture g) {
@@ -201,14 +256,11 @@ void PlayerTask(void*)
                  (int)(NowMs() - t0), (unsigned)(prebuffer / 1024));
 
         if (!g_stop && g_got_data) {
-            // The volume the user has set (never changed); speech plays a little louder, see kSpeechVolumeBoost.
-            int volume = (int)GetHAL().getSpeakerVolume();
-            if (g_speech) volume = std::min(100, volume + kSpeechVolumeBoost);
-            // Not permanent: AudioCodec::SetOutputVolume also stores the value as the user's volume, so a boosted
-            // value would become the new base and grow with every answer (seen 2026-12-19: 70 -> 85 -> 100).
-            GetHAL().setSpeakerVolume((uint8_t)volume, false);
+            // The volume was set by StartPlayer (NVS: not allowed on this PSRAM-stack task); the codec applies it here.
             codec->EnableOutput(true);
-            ESP_LOGI(TAG, "playing (volume %d, user volume %d)", volume, (int)GetHAL().getSpeakerVolume());
+            ESP_LOGI(TAG, "playing (volume %d, user volume %d; internal RAM free %u KB, lowest %u KB)", g_play_volume,
+                     g_user_volume, (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+                     (unsigned)(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024));
 
             std::vector<uint8_t> raw(kChunkBytes);
             std::vector<int16_t> samples;
@@ -283,11 +335,12 @@ void PlayerTask(void*)
         g_buf = nullptr;
     }
     esp_wifi_set_ps(g_old_ps);  // power save back on
-    ESP_LOGI(TAG, "stopped (received %u KB, underruns %u)", (unsigned)(g_rx_bytes / 1024), (unsigned)g_underruns);
-    g_running = false;
+    ESP_LOGI(TAG, "stopped (received %u KB, underruns %u; stack never used: rx %u, play %u, touch %u bytes)",
+             (unsigned)(g_rx_bytes / 1024), (unsigned)g_underruns, WorkerStackFree(g_reader_worker),
+             WorkerStackFree(g_player_worker), WorkerStackFree(g_watcher_worker));
     auto cb = g_on_stopped;
+    g_running = false;
     if (cb) cb();
-    vTaskDelete(nullptr);
 }
 
 }  // namespace
@@ -332,6 +385,11 @@ bool SpeechPlayerStart(std::function<void(bool got_audio)> on_stopped)
 static bool StartPlayer(const char* url, bool speech, std::function<void()> on_stopped)
 {
     if (g_running.exchange(true)) return false;
+    if (!WorkerEnsure(g_reader_worker) || !WorkerEnsure(g_watcher_worker) || !WorkerEnsure(g_player_worker)) {
+        ESP_LOGE(TAG, "could not create the radio tasks");
+        g_running = false;
+        return false;
+    }
     g_url          = url;
     g_speech       = speech;
     g_stop         = false;
@@ -353,35 +411,20 @@ static bool StartPlayer(const char* url, bool speech, std::function<void()> on_s
         g_running = false;
         return false;
     }
+    // The volume the user has set (never changed); speech plays a little louder, see kSpeechVolumeBoost.
+    // Not permanent: AudioCodec::SetOutputVolume also stores the value as the user's volume, so a boosted value would
+    // become the new base and grow with every answer (seen 2026-12-19: 70 -> 85 -> 100). Done here, not in the player
+    // task: both calls read/write NVS (flash), which a PSRAM-stack task must not do.
+    g_user_volume = (int)GetHAL().getSpeakerVolume();
+    g_play_volume = speech ? std::min(100, g_user_volume + kSpeechVolumeBoost) : g_user_volume;
+    GetHAL().setSpeakerVolume((uint8_t)g_play_volume, false);
     ESP_LOGI(TAG, "starting %s: %s", speech ? "speech" : "radio", url);
-    // Each "done" flag is false only while its task exists, so the wait below is exact even after a partial start.
-    g_reader_done  = true;
-    g_watcher_done = true;
-    bool ok = true;
-    g_reader_done = false;
-    if (xTaskCreate(ReaderTask, "radio_rx", 8192, nullptr, 2, nullptr) != pdPASS) {
-        g_reader_done = true;
-        ok            = false;
-    }
-    if (ok) {
-        g_watcher_done = false;
-        if (xTaskCreate(WatcherTask, "radio_touch", 3072, nullptr, 1, nullptr) != pdPASS) {
-            g_watcher_done = true;
-            ok             = false;
-        }
-    }
-    if (ok && xTaskCreate(PlayerTask, "radio_play", 6144, nullptr, 3, nullptr) != pdPASS) ok = false;
-    if (!ok) {
-        ESP_LOGE(TAG, "could not create the radio tasks");
-        g_stop = true;
-        const int64_t t_wait = NowMs();
-        while ((!g_reader_done || !g_watcher_done) && NowMs() - t_wait < 8000) vTaskDelay(pdMS_TO_TICKS(50));
-        vStreamBufferDeleteWithCaps(g_buf);
-        g_buf     = nullptr;
-        esp_wifi_set_ps(g_old_ps);
-        g_running = false;
-        return false;
-    }
+    // The tasks already exist (above); waking them cannot fail. Each "done" flag is false while its task works.
+    g_reader_done  = false;
+    g_watcher_done = false;
+    WorkerGo(g_reader_worker);
+    WorkerGo(g_watcher_worker);
+    WorkerGo(g_player_worker);
     return true;
 }
 
@@ -400,7 +443,7 @@ namespace {
 constexpr int kCueAmplitude = 24000;  // of 32767 (about -2.7 dB): clearly audible; the loudness also follows the user's speaker volume
 std::atomic<bool> g_cue_running{false};
 
-void WaitCueTask(void*)
+void WaitCueRun()
 {
     auto* codec = Board::GetInstance().GetAudioCodec();
     if (codec && !g_running) {
@@ -417,8 +460,7 @@ void WaitCueTask(void*)
             }
         }
         pcm.insert(pcm.end(), tail_len, 0);
-        GetHAL().setSpeakerVolume(GetHAL().getSpeakerVolume(), false);
-        codec->EnableOutput(true);
+        codec->EnableOutput(true);  // the user's volume was set by WaitCuePlay (NVS: not on this PSRAM-stack task)
         std::vector<int16_t> chunk;
         for (size_t pos = 0; pos < pcm.size(); pos += 480) {
             const size_t n = std::min<size_t>(480, pcm.size() - pos);
@@ -428,8 +470,8 @@ void WaitCueTask(void*)
         if (!g_running) codec->EnableOutput(false);
     }
     g_cue_running = false;
-    vTaskDelete(nullptr);
 }
+Worker g_cue_worker = {"wait_cue", 4096, 2, WaitCueRun};
 }  // namespace
 
 void WaitCuePlay()
@@ -437,7 +479,13 @@ void WaitCuePlay()
     if (g_running) return;
     bool expected = false;
     if (!g_cue_running.compare_exchange_strong(expected, true)) return;
-    if (xTaskCreate(WaitCueTask, "wait_cue", 4096, nullptr, 2, nullptr) != pdPASS) g_cue_running = false;
+    // Back to the user's volume (a boosted own-voice answer may have left the codec louder). NVS: done here.
+    GetHAL().setSpeakerVolume(GetHAL().getSpeakerVolume(), false);
+    if (!WorkerEnsure(g_cue_worker)) {
+        g_cue_running = false;
+        return;
+    }
+    WorkerGo(g_cue_worker);
 }
 
 #else  // !RADIO_PLAYER
