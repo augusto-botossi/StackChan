@@ -6,8 +6,15 @@
 #include <fmt/format.h>
 #include <sstream>
 #include <vector>
+#include <map>
+#include <cstdlib>
 
 static const std::string_view _tag = "GpsModule";
+
+// Every 30 s the update task logs what came from the GPS: bytes, sentences, fix quality and
+// satellites. 0 bytes means the module is not talking to us at all (power, cable, UART);
+// sentences with quality 0 mean it talks but has no fix yet. 0 turns the log off.
+#define GPS_STATUS_LOG_MS 30000
 
 struct GpsModule::Impl {
     uart_port_t uart_num;
@@ -67,11 +74,48 @@ static void _update_task(void* param)
     mclog::tagInfo(_tag, "start update task");
 
     uint8_t buf[256];
+
+    // Status counters, only touched by this task.
+    uint32_t st_bytes = 0, st_lines = 0;
+    int st_quality = -1, st_used = -1;       // from the last GGA (-1: no GGA seen)
+    std::map<std::string, int> st_in_view;   // talker (GP, GL, GA, GB, BD) -> satellites in view (GSV)
+    TickType_t st_last = xTaskGetTickCount();
+
     while (1) {
         int len = uart_read_bytes(impl->uart_num, buf, sizeof(buf), pdMS_TO_TICKS(20));
+        if (len > 0) st_bytes += len;
+#if GPS_STATUS_LOG_MS > 0
+        if (xTaskGetTickCount() - st_last >= pdMS_TO_TICKS(GPS_STATUS_LOG_MS)) {
+            std::string views;
+            for (const auto& kv : st_in_view) views += fmt::format(" {} {}", kv.first, kv.second);
+            if (views.empty()) views = " none";
+            mclog::tagInfo(_tag, "status: {} bytes, {} sentences in {} s; fix quality {}, satellites used {}, in view:{}",
+                           st_bytes, st_lines, GPS_STATUS_LOG_MS / 1000, st_quality, st_used, views);
+            st_bytes = st_lines = 0;
+            st_quality = st_used = -1;
+            st_in_view.clear();
+            st_last = xTaskGetTickCount();
+        }
+#endif
         for (int i = 0; i < len; i++) {
             char c = (char)buf[i];
             if (c == '\n') {
+                const std::string& ln = impl->line_buffer;
+                if (!ln.empty() && ln[0] == '$') {
+                    st_lines++;
+                    if (ln.size() > 6 && (ln.compare(3, 3, "GGA") == 0 || ln.compare(3, 3, "GSV") == 0)) {
+                        std::vector<std::string> f;
+                        std::stringstream ss(ln);
+                        std::string tok;
+                        while (std::getline(ss, tok, ',')) f.push_back(tok);
+                        if (ln.compare(3, 3, "GGA") == 0 && f.size() > 7) {
+                            st_quality = std::atoi(f[6].c_str());
+                            st_used    = std::atoi(f[7].c_str());
+                        } else if (ln.compare(3, 3, "GSV") == 0 && f.size() > 3) {
+                            st_in_view[ln.substr(1, 2)] = std::atoi(f[3].c_str());
+                        }
+                    }
+                }
                 //mclog::tagInfo(_tag, "NMEA: {}", impl->line_buffer);   // <-- add this temporarily to log GPS coordinates to console for testing
                 GpsModule::Fix fix;
                 {
@@ -120,7 +164,7 @@ GpsModule::GpsModule(uart_port_t uart_num, int baud_rate, int tx_pin, int rx_pin
     uart_set_pin(uart_num, tx_pin, rx_pin, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
 
     mclog::tagInfo(_tag, "GPS UART ready");
-    xTaskCreatePinnedToCoreWithCaps(_update_task, "gpsmodule", 1024 * 4, _impl, 2, NULL, 1, MALLOC_CAP_SPIRAM);
+    xTaskCreatePinnedToCoreWithCaps(_update_task, "gpsmodule", 1024 * 6, _impl, 2, NULL, 1, MALLOC_CAP_SPIRAM);
 }
 
 GpsModule::~GpsModule()

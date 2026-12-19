@@ -991,7 +991,38 @@ class LanguageModeTests(unittest.TestCase):
         self.assertNotIn(bs.becky_pt.QUESTION_TRANSLATE_SYSTEM, [c[1] for c in self.calls])
 
 
+class HomeFallbackTests(unittest.TestCase):
+    # 2026-12-19: indoors the GPS rarely has a fix; after a reboot the device sends no position at all
+    def test_home_only_without_a_position(self):
+        home = "Friedrichsdorf, Germany"
+        f = bs.with_home({"temperature_c": 24.8}, home)
+        self.assertEqual((f["town"], f["country"], f["at_home"], f["temperature_c"]), ("Friedrichsdorf", "Germany", True, 24.8))
+        gps = {"town": "Oberursel", "country": "Germany", "lat": 50.2, "lon": 8.58}
+        self.assertEqual(bs.with_home(gps, home), gps)                     # a real position always wins
+        self.assertEqual(bs.with_home({"lat": 50.2, "lon": 8.6}, home).get("town"), None)   # coordinates, no town
+        self.assertEqual(bs.with_home({}, ""), {})                          # no --home: nothing added
+        self.assertEqual(bs.with_home({}, "Friedrichsdorf")["town"], "Friedrichsdorf")
+
+    def test_sentence_says_at_home(self):
+        f = bs.with_home({}, "Friedrichsdorf, Germany")
+        self.assertEqual(bs.build_facts("Where are we?", f), "We are at home in Friedrichsdorf, Germany.")
+        self.assertEqual(bs.build_facts("Where are we?", {"town": "Oberursel", "country": "Germany"}),
+                         "We are near Oberursel, Germany.")
+        ans, act = bs.guard_answer("Where are we?", "We are at home in Friedrichsdorf, Germany.",
+                                   "We are at home in Friedrichsdorf, Germany.")
+        self.assertEqual(ans, "We are at home in Friedrichsdorf, Germany.")
+
+
 class PortugueseGuardTests(unittest.TestCase):
+    def test_sentence_starting_verb_is_not_a_name(self):
+        # 2026-12-19: "Qual é a nossa localização?" -> "Estamos perto de ..." was refused as invented_name(Estamos)
+        facts = "We are near Friedrichsdorf, Alemanha."
+        raw = "Estamos perto de Friedrichsdorf, Alemanha."
+        ans, act = bs.guard_answer("Qual é a nossa localização?", facts, raw, lang="pt")
+        self.assertEqual(ans, raw)
+        ans, act = bs.guard_answer("Qual é a nossa localização?", facts, "Estamos perto de Oberursel, Alemanha.", lang="pt")
+        self.assertEqual(ans, bs.REFUSAL)   # a town that was not supplied is still refused
+
     def test_numbers_by_digits(self):
         facts = "From Wikipedia: Pico da Neblina is 2,995.3 metres above sea level."
         ans, act = bs.guard_answer("Qual é a altura do Pico da Neblina?", facts, "O Pico da Neblina tem 2.995,3 metros.",

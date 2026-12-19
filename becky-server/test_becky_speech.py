@@ -129,6 +129,24 @@ class SpeechTests(unittest.TestCase):
         self.assertIsNone(sp.start(""))
         self.assertIsNone(sp.take())
 
+    def test_pacing(self):
+        # 1 s of audio at 2x real time with a 0.2 s burst: about 0.4 s; the bytes are the same as unpaced
+        sp = self.make(synth=lambda text: b"\x01\x00" * S.SAMPLE_RATE, pace=2.0, burst_ms=200, lead_ms=0)
+        sp.start("Um.")
+        job = sp.take()
+        out = []
+        t = time.time()
+        sp.stream(job, out.append)
+        took = time.time() - t
+        self.assertEqual(b"".join(out), b"\x01\x00" * S.SAMPLE_RATE)
+        self.assertGreater(took, 0.3)
+        self.assertLess(took, 1.0)
+        self.assertTrue(all(len(p) <= 1600 for p in out))
+
+    def test_retransmit_counter(self):
+        n = S.tcp_retransmits()
+        self.assertTrue(n is None or n >= 0)
+
     def test_unreachable_service(self):
         sp = S.Speech(url="http://127.0.0.1:9", log=lambda m: None)
         self.assertFalse(sp.available())

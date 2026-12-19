@@ -34,6 +34,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -57,6 +58,10 @@ try:
     import becky_speech
 except ImportError:      # Becky's own Portuguese voice is off without becky_speech.py (the module's voice reads it)
     becky_speech = None
+try:
+    import becky_hearing
+except ImportError:      # the tower's ears (POST /ask_audio) are off without becky_hearing.py
+    becky_hearing = None
 
 # ----------------------------------------------------------------------------
 # Settings
@@ -375,6 +380,18 @@ def wanted_topics(question):
     return [t for t in FACT_ORDER if t in topics]
 
 
+def with_home(facts, home):
+    """No GPS position from the device (indoors after a reboot): the configured home place (--home-place), marked at_home so
+    the sentence says 'at home in ...' and never pretends to be a live GPS reading. A real position always wins."""
+    if not home or (facts or {}).get("town") or (facts or {}).get("lat") is not None:
+        return facts or {}
+    town, _, country = [p.strip() for p in home.partition(",")]
+    f = dict(facts or {}, town=town, at_home=True)
+    if country:
+        f["country"] = country
+    return f
+
+
 def build_facts(question, facts, topics=None):
     """Return the fact sentences (a string) for the topics the question asks about (topics: already chosen, e.g. by
     becky_pt.fact_topics for a Portuguese question; None = from the English patterns)."""
@@ -385,7 +402,7 @@ def build_facts(question, facts, topics=None):
             where = facts["town"]
             if facts.get("country"):
                 where += ", " + facts["country"]
-            s = "We are near %s." % where
+            s = ("We are at home in %s." if facts.get("at_home") else "We are near %s.") % where
         elif topic == "coordinates" and facts.get("lat") is not None and facts.get("lon") is not None:
             s = "Our coordinates are latitude %s and longitude %s." % (_coord(facts["lat"]), _coord(facts["lon"]))
         elif topic == "temperature" and facts.get("temperature_c") is not None:
@@ -416,7 +433,8 @@ _REFUSAL_SENTENCE_PT = re.compile(r"^\s*(?:eu )?n[ãa]o sei\b[^.!?]*[.!?]?\s*$",
 # capitalized Portuguese words that start sentences or are common (the invented-name check skips them)
 STOP_WORDS_PT = set("""o a os as um uma uns umas em no na nos nas de do da dos das e é foi são era sim não ele ela eles elas
 eu nós você segundo isso este esta esse essa aqui agora hoje bom boa olá oi obrigado obrigada claro também mas ou se que
-qual quem quando onde como por para com sem sobre entre ainda já muito muita depois antes ao aos às pelo pela seu sua""".split())
+qual quem quando onde como por para com sem sobre entre ainda já muito muita depois antes ao aos às pelo pela seu sua
+estamos estou está estão estava fica ficamos ficam tem temos há""".split())   # verbs that start a sentence ("Estamos perto de ...")
 # The model talks about the Wikipedia passage instead of answering ("The text cuts off there, so I don't know...",
 # seen once with Qwen4 on 2026-12-10). Treated as a refusal, so the model-only retry gets a chance.
 _META_COMMENT = re.compile(r"\b(?:the|this|that) (?:text|passage|excerpt|snippet|article|provided (?:text|information)|"
@@ -630,6 +648,8 @@ class Becky:
         self.model_lock = threading.Lock()   # one question at a time
         self.log_lock = threading.Lock()
         self.speech = None               # --tts-url: becky_speech.Speech, Becky's own voice for Portuguese answers
+        self.hearing = None              # --asr-url: becky_hearing.Hearing, the tower's ears for POST /ask_audio
+        self.home = None                 # "Town, Country" used when the device sends no position (--home-place)
         self.lang_mode = "en"            # "pt" after "Let's speak Portuguese" (kept in memory: a restart is English)
 
     # -- Model server: Ollama /api/chat or an OpenAI-compatible /v1/chat/completions ---------------------
@@ -733,7 +753,7 @@ class Becky:
     def ask(self, payload):
         t0 = time.time()
         question = clean_asr(str(payload.get("question", "")))
-        facts = payload.get("facts") or {}
+        facts = with_home(payload.get("facts") or {}, self.home)
         if not question:
             return {"ok": False, "answer": "I did not hear a question.", "error": "empty question"}
 
@@ -1266,15 +1286,95 @@ def make_handler(becky):
             self.end_headers()
             try:
                 self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, becky_speech.SEND_BUFFER)
             except OSError:
                 pass
             speech.stream(job, self.wfile.write)
             self.close_connection = True
 
+        def _reply_text(self, result, extra=None):
+            """The plain-text answer for the firmware; an action (radio) travels in a header: X-Becky-Action: radio_play.
+            Portuguese answers in Becky's own voice (Phase 2): "X-Becky-Speech: pt" tells the device to play
+            GET /speech/stream instead of sending the text to MeloTTS; the audio is being made from now on.
+            Without the header (TTS service down, or --tts-url not set) the module reads the text as before."""
+            extra = dict(extra or {})
+            action = result.get("action") or {}
+            if action.get("type"):
+                extra["X-Becky-Action"] = action["type"]
+            if (result.get("lang") == "pt" and becky.speech is not None and result.get("answer")
+                    and becky.speech.available() and becky.speech.start(result["answer"]) is not None):
+                extra["X-Becky-Speech"] = "pt"
+            self._send(200, result["answer"], "text/plain; charset=utf-8", extra or None)
+
+        def _ask_audio(self):
+            """The question as raw 16 kHz mono 16-bit PCM, recorded by the StackChan (Phase 2, hearing). Headers:
+            X-Becky-Facts (the same facts JSON as /ask_text), X-Becky-Module-Text (optional, percent-encoded: what the
+            module's Whisper heard). The tower's ASR finds the words and the language; the answer is the same as on
+            /ask_text, plus X-Becky-Heard (percent-encoded UTF-8) and X-Becky-Heard-Lang. Nothing heard -> 204, and the
+            device can use the module's text instead. Every recording is saved (--clips)."""
+            hearing = becky.hearing
+            n = int(self.headers.get("Content-Length", "0") or 0)
+            if n > 4 * 1024 * 1024:
+                self._send(413, json.dumps({"error": "audio too long"}))
+                return
+            pcm = self.rfile.read(n) if n else b""
+            if hearing is None:
+                self._send(503, json.dumps({"error": "the tower's ears are off (--asr-url)"}))
+                return
+            facts = {}
+            raw = self.headers.get("X-Becky-Facts") or ""
+            if raw:
+                try:
+                    facts = json.loads(raw.encode("latin-1").decode("utf-8"))
+                except Exception:
+                    try:
+                        facts = json.loads(raw)
+                    except Exception:
+                        facts = {}
+            module_text = urllib.parse.unquote(self.headers.get("X-Becky-Module-Text") or "")
+            try:
+                rate = int(self.headers.get("X-Becky-Rate") or 16000)    # the CoreS3 records at 24 kHz
+            except ValueError:
+                rate = 16000
+            if not 8000 <= rate <= 48000:
+                rate = 16000
+            t0 = time.time()
+            try:
+                heard = hearing.transcribe(pcm, rate=rate)
+            except Exception as exc:
+                print("[ears] ASR failed: %s: %s" % (type(exc).__name__, exc), file=sys.stderr)
+                hearing.save_clip(pcm, {"heard": None, "error": str(exc), "module_text": module_text,
+                                        "facts": facts}, rate)
+                self._send(503, json.dumps({"error": "ASR failed: %s" % type(exc).__name__}))
+                return
+            text = becky_hearing.clean_heard(heard.get("text"))
+            lang = heard.get("lang")
+            meta = {"heard": text, "raw": heard.get("text"), "lang": lang, "lang_prob": heard.get("lang_prob"),
+                    "asr_ms": heard.get("ms"), "model": heard.get("model"), "module_text": module_text,
+                    "facts": facts}   # what the device sent with the question (sensors, GPS)
+            print("[ears] %d ms, %s (p=%s): %r%s" % (heard.get("ms", 0), lang, heard.get("lang_prob"), text,
+                                                   "   module heard %r" % module_text if module_text else ""),
+                  file=sys.stderr)
+            if not text:
+                hearing.save_clip(pcm, meta, rate)
+                self._send(204, b"", "text/plain; charset=utf-8",
+                           {"X-Becky-Heard": "", "X-Becky-Heard-Lang": lang or ""})
+                return
+            # Portuguese heard -> the Portuguese path directly; English -> as before (Portuguese mode still translates)
+            result = becky.ask({"question": text, "facts": facts, "lang": "pt" if lang == "pt" else None})
+            meta["answer"] = result.get("answer")
+            meta["ms_total"] = int((time.time() - t0) * 1000)
+            hearing.save_clip(pcm, meta, rate)
+            self._reply_text(result, {"X-Becky-Heard": urllib.parse.quote(text, safe=" "),
+                                      "X-Becky-Heard-Lang": lang or ""})
+
         def do_POST(self):
             path = self.path.split("?")[0]
+            if path == "/ask_audio":
+                self._ask_audio()
+                return
             if path not in ("/ask", "/ask_text"):
-                self._send(404, json.dumps({"error": "use POST /ask or POST /ask_text"}))
+                self._send(404, json.dumps({"error": "use POST /ask, /ask_text or /ask_audio"}))
                 return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -1284,16 +1384,7 @@ def make_handler(becky):
                 return
             result = becky.ask(payload)
             if path == "/ask_text":
-                # the firmware reads plain text; an action (radio) travels in a header: X-Becky-Action: radio_play
-                action = result.get("action") or {}
-                extra = {"X-Becky-Action": action["type"]} if action.get("type") else {}
-                # Portuguese answers in Becky's own voice (Phase 2): "X-Becky-Speech: pt" tells the device to play
-                # GET /speech/stream instead of sending the text to MeloTTS; the audio is being made from now on.
-                # Without the header (TTS service down, or --tts-url not set) the module reads the text as before.
-                if (result.get("lang") == "pt" and becky.speech is not None and result.get("answer")
-                        and becky.speech.available() and becky.speech.start(result["answer"]) is not None):
-                    extra["X-Becky-Speech"] = "pt"
-                self._send(200, result["answer"], "text/plain; charset=utf-8", extra or None)
+                self._reply_text(result)
             else:
                 self._send(200, json.dumps(result, ensure_ascii=False))
 
@@ -1388,6 +1479,14 @@ def main():
                     help="Becky's own voice for Portuguese answers: the TTS service (becky_tts.py), e.g. "
                          "http://127.0.0.1:8093; answers on /ask_text then carry X-Becky-Speech: pt and the audio "
                          "comes from GET /speech/stream; default: off (the module's MeloTTS reads them)")
+    ap.add_argument("--asr-url", default="", metavar="URL",
+                    help="the tower's ears for POST /ask_audio: the ASR service (becky_asr.py), e.g. "
+                         "http://127.0.0.1:8094; default: off (/ask_audio answers 503)")
+    ap.add_argument("--home-place", default="", metavar="TOWN,COUNTRY",
+                    help='home place used when the device sends no GPS position, e.g. Friedrichsdorf,Germany '
+                         '(answers say "at home in ..."); empty = none. Not the radio\'s --home-country')
+    ap.add_argument("--clips", default="~/becky/clips",
+                    help="folder where every /ask_audio recording is kept as a WAV with clips/index.jsonl ('' = none)")
     ap.add_argument("--log", default="becky_server_log.jsonl")
     ap.add_argument("--no-warmup", action="store_true")
     args = ap.parse_args()
@@ -1452,6 +1551,16 @@ def main():
         wiki.answer_ok = can_retry_open
     if wiki is not None and args.wiki_cross_check:
         becky.cross_check = True
+    if args.home_place:
+        becky.home = args.home_place
+        print("Home (when no GPS position arrives): %s" % args.home_place)
+    if args.asr_url:
+        if becky_hearing is None:
+            print("note: becky_hearing.py not found next to the server - /ask_audio is off")
+        else:
+            becky.hearing = becky_hearing.Hearing(args.asr_url, clips_dir=args.clips or None)
+            print("Ears: %s (%s), clips in %s" % (args.asr_url, "reachable" if becky.hearing.available() else
+                                                  "NOT reachable yet", args.clips or "(not kept)"))
     if args.tts_url:
         if becky_speech is None:
             print("note: becky_speech.py not found next to the server - Portuguese answers use the module's voice")

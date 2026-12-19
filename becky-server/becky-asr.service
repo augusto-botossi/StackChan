@@ -1,0 +1,19 @@
+# Becky's ears on the tower (Parakeet-TDT-0.6B-v3 int8 via onnx-asr, becky_asr.py; needs onnx-asr in ~/asr/venv) on 127.0.0.1:8094, used by becky-server --asr-url.
+# Install on the tower (after asr_setup.sh):
+#   sudo cp ~/becky/becky-asr.service /etc/systemd/system/becky-asr.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now becky-asr
+#   journalctl -u becky-asr -n 20 --no-pager
+[Unit]
+Description=Becky ears (faster-whisper)
+After=network-online.target
+
+[Service]
+User=bottos
+WorkingDirectory=/home/bottos/becky
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/bottos/asr/venv/bin/python /home/bottos/becky/becky_asr.py --port 8094 --engine parakeet --quant int8 --threads 4
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

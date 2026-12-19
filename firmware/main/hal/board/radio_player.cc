@@ -40,8 +40,20 @@ constexpr size_t kChunkBytes    = 2048;        // 43 ms
 constexpr int kMaxConnectFails  = 60;      // x 2 s: keep trying for about 2 minutes (Wi-Fi outages, station restarts)
 constexpr int kGiveUpSilenceMs  = 120000;  // stop only after 2 minutes without audio
 constexpr int64_t kArmValidMs   = 60000;
+// Speech mode: the Dell makes each sentence faster than she speaks it (speech_check.py: 0 ms of extra buffer needed),
+// so a short prebuffer only covers Wi-Fi jitter; the stream is short, so no reconnects.
+constexpr size_t kSpeechPrebufferBytes  = 9600;   // 300 ms
+constexpr int    kSpeechGiveUpSilenceMs = 15000;
+// Becky's own voice (Kitsune, already near full scale on the tower: peak 0.84) plays this many volume steps
+// above the user's speaker volume, capped at 100, so it matches MeloTTS on the module. The radio keeps the
+// user's volume; the setting itself is never changed. 0 = same as the radio.
+constexpr int kSpeechVolumeBoost = 10;
+constexpr int    kSpeechTailMs          = 150;    // silence after the last word, so the codec does not clip it
 
 std::atomic<int64_t> g_armed_at_ms{0};
+std::atomic<int64_t> g_speech_armed_at_ms{0};
+std::atomic<bool> g_speech{false};       // true while the player runs in speech mode
+const char* g_url = RADIO_STREAM_URL;
 std::atomic<bool> g_running{false};
 std::atomic<bool> g_stop{false};
 std::atomic<bool> g_reader_done{true};
@@ -70,9 +82,10 @@ void ReaderTask(void*)
 {
     std::vector<uint8_t> chunk(kChunkBytes);
     int fails = 0;
-    while (!g_stop && fails < kMaxConnectFails) {
+    const int max_fails = g_speech ? 1 : kMaxConnectFails;
+    while (!g_stop && fails < max_fails) {
         esp_http_client_config_t cfg = {};
-        cfg.url                      = RADIO_STREAM_URL;
+        cfg.url                      = g_url;
         cfg.method                   = HTTP_METHOD_GET;
         cfg.timeout_ms               = 5000;
         cfg.buffer_size              = 2048;
@@ -126,14 +139,15 @@ void ReaderTask(void*)
                     }
                 }
             } else {
-                ESP_LOGW(TAG, "stream request answered HTTP %d (no station selected?)", status);
+                ESP_LOGW(TAG, "stream request answered HTTP %d (%s)", status,
+                         g_speech ? "no speech waiting on the Dell" : "no station selected?");
             }
         } else {
             ESP_LOGW(TAG, "stream connect failed");
         }
         esp_http_client_close(client);  // the Dell notices and stops ffmpeg
         esp_http_client_cleanup(client);
-        if (g_stop) break;
+        if (g_stop || g_speech) break;  // speech: one request; the stream ends with the answer
         fails = got_data_this_time ? 0 : fails + 1;
         ESP_LOGW(TAG, "stream ended or lost, reconnect attempt %d of %d (rssi %d dBm)", fails, kMaxConnectFails, WifiRssi());
         vTaskDelay(pdMS_TO_TICKS(2000));
@@ -177,17 +191,24 @@ void PlayerTask(void*)
 
         // Wait for about 1 s of audio (or the reader giving up).
         const int64_t t0 = NowMs();
-        while (!g_stop && xStreamBufferBytesAvailable(g_buf) < kPrebufferBytes && !g_reader_done &&
+        const size_t prebuffer = g_speech ? kSpeechPrebufferBytes : kPrebufferBytes;
+        const int give_up_ms   = g_speech ? kSpeechGiveUpSilenceMs : kGiveUpSilenceMs;
+        while (!g_stop && xStreamBufferBytesAvailable(g_buf) < prebuffer && !g_reader_done &&
                NowMs() - t0 < 10000) {
             vTaskDelay(pdMS_TO_TICKS(50));
         }
         ESP_LOGI(TAG, "prebuffer: %u KB after %d ms (wanted %u KB)", (unsigned)(xStreamBufferBytesAvailable(g_buf) / 1024),
-                 (int)(NowMs() - t0), (unsigned)(kPrebufferBytes / 1024));
+                 (int)(NowMs() - t0), (unsigned)(prebuffer / 1024));
 
         if (!g_stop && g_got_data) {
-            codec->SetOutputVolume(GetHAL().getSpeakerVolume());  // the volume the user has set; Becky never changes it
+            // The volume the user has set (never changed); speech plays a little louder, see kSpeechVolumeBoost.
+            int volume = (int)GetHAL().getSpeakerVolume();
+            if (g_speech) volume = std::min(100, volume + kSpeechVolumeBoost);
+            // Not permanent: AudioCodec::SetOutputVolume also stores the value as the user's volume, so a boosted
+            // value would become the new base and grow with every answer (seen 2026-12-19: 70 -> 85 -> 100).
+            GetHAL().setSpeakerVolume((uint8_t)volume, false);
             codec->EnableOutput(true);
-            ESP_LOGI(TAG, "playing (volume %d)", (int)GetHAL().getSpeakerVolume());
+            ESP_LOGI(TAG, "playing (volume %d, user volume %d)", volume, (int)GetHAL().getSpeakerVolume());
 
             std::vector<uint8_t> raw(kChunkBytes);
             std::vector<int16_t> samples;
@@ -234,11 +255,15 @@ void PlayerTask(void*)
                     if (g_reader_done) break;                    // station over, nothing left to play
                     g_underruns++;
                     codec->OutputData(silence);  // underrun: quiet instead of a buzz
-                    if (NowMs() - last_data_ms > kGiveUpSilenceMs) {
-                        ESP_LOGW(TAG, "no audio for %d s - giving up", kGiveUpSilenceMs / 1000);
+                    if (NowMs() - last_data_ms > give_up_ms) {
+                        ESP_LOGW(TAG, "no audio for %d s - giving up", give_up_ms / 1000);
                         break;
                     }
                 }
+            }
+            if (g_speech && !g_stop) {
+                std::vector<int16_t> tail(kCodecRate * kSpeechTailMs / 1000, 0);
+                codec->OutputData(tail);
             }
             codec->EnableOutput(false);
         } else if (!g_stop) {
@@ -278,9 +303,37 @@ bool RadioPlayerTakeArmed()
     return at != 0 && NowMs() - at < kArmValidMs;
 }
 
+void SpeechPlayerArm()
+{
+    g_speech_armed_at_ms = NowMs();
+}
+
+bool SpeechPlayerTakeArmed()
+{
+    const int64_t at = g_speech_armed_at_ms.exchange(0);
+    return at != 0 && NowMs() - at < kArmValidMs;
+}
+
+static bool StartPlayer(const char* url, bool speech, std::function<void()> on_stopped);
+
 bool RadioPlayerStart(std::function<void()> on_stopped)
 {
+    return StartPlayer(RADIO_STREAM_URL, false, std::move(on_stopped));
+}
+
+bool SpeechPlayerStart(std::function<void(bool got_audio)> on_stopped)
+{
+    // g_got_data is still valid when the player task calls on_stopped (it is reset only by the next start)
+    return StartPlayer(SPEECH_STREAM_URL, true, [cb = std::move(on_stopped)]() {
+        if (cb) cb(g_got_data.load());
+    });
+}
+
+static bool StartPlayer(const char* url, bool speech, std::function<void()> on_stopped)
+{
     if (g_running.exchange(true)) return false;
+    g_url          = url;
+    g_speech       = speech;
     g_stop         = false;
     g_got_data     = false;
     g_reader_done  = false;
@@ -300,7 +353,7 @@ bool RadioPlayerStart(std::function<void()> on_stopped)
         g_running = false;
         return false;
     }
-    ESP_LOGI(TAG, "starting: %s", RADIO_STREAM_URL);
+    ESP_LOGI(TAG, "starting %s: %s", speech ? "speech" : "radio", url);
     // Each "done" flag is false only while its task exists, so the wait below is exact even after a partial start.
     g_reader_done  = true;
     g_watcher_done = true;
@@ -364,7 +417,7 @@ void WaitCueTask(void*)
             }
         }
         pcm.insert(pcm.end(), tail_len, 0);
-        codec->SetOutputVolume(GetHAL().getSpeakerVolume());
+        GetHAL().setSpeakerVolume(GetHAL().getSpeakerVolume(), false);
         codec->EnableOutput(true);
         std::vector<int16_t> chunk;
         for (size_t pos = 0; pos < pcm.size(); pos += 480) {
@@ -392,6 +445,9 @@ void WaitCuePlay()
 void RadioPlayerArm() {}
 bool RadioPlayerTakeArmed() { return false; }
 bool RadioPlayerStart(std::function<void()>) { return false; }
+void SpeechPlayerArm() {}
+bool SpeechPlayerTakeArmed() { return false; }
+bool SpeechPlayerStart(std::function<void(bool)>) { return false; }
 void RadioPlayerStop() {}
 bool RadioPlayerActive() { return false; }
 void WaitCuePlay() {}

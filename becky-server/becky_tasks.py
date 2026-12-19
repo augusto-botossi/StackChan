@@ -144,7 +144,7 @@ class Tasks:
         parts = ["It is %s." % spoken_time(self.now(), self.clock)]
         if facts.get("town"):
             where = facts["town"] + (", " + facts["country"] if facts.get("country") else "")
-            parts.append("We are near %s." % where)
+            parts.append(("We are at home in %s." if facts.get("at_home") else "We are near %s.") % where)
         if facts.get("temperature_c") is not None:
             parts.append("The temperature is %s degrees%s." %
                          (num(facts["temperature_c"]), word("temperature", facts["temperature_c"])))

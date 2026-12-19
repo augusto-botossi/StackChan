@@ -225,6 +225,11 @@ private:
 
     bool _music_active = false;                // radio playing: the agent stays in State::Speaking until it ends
     std::atomic<bool> _music_ended{false};     // set by the radio player task when it has stopped
+    // A Dell answer in Becky's own voice (X-Becky-Speech, /speech/stream on the CoreS3 speaker; Phase 2, 2026-12-17)
+    bool _own_voice_active = false;
+    std::atomic<bool> _own_voice_ended{false};      // set by the player task
+    std::atomic<bool> _own_voice_got_audio{false};  // false: nothing arrived -> MeloTTS reads the text
+    std::string _own_voice_text;
     bool _finish_queued = false;  // guards against melotts's duplicate finish signal (confirmed via testing: it sends finished:true twice)
 
     // Text-length-based estimate for when melotts's local playback (via

@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""
+becky_asr.py - Becky's ears on the tower (Phase 2, hearing; 2026-12-17).
+
+The StackChan records the question with the CoreS3 microphones and sends it to becky_server.py (POST /ask_audio),
+which asks this service for the words. faster-whisper on the CPU (the GPU is full with Gemma), first model
+large-v3-turbo (English and Portuguese, finds the language itself). Language detection is limited to English and
+Portuguese: if Whisper thinks it heard another language, the question is transcribed again as the likelier of the two.
+
+  POST /transcribe[?lang=en|pt][&rate=24000]   body: raw mono 16-bit little-endian PCM (16 kHz unless rate= says
+       otherwise; the StackChan's CoreS3 records at 24 kHz, resampled here with PyAV, which faster-whisper installs)
+       -> {"text", "lang", "lang_prob", "ms", "audio_ms", "model", "no_speech"}
+  GET  /health
+
+Engines (2026-12-19, measured on the tower's CPU on 30 test clips): whisper large-v3-turbo about 12 s per clip
+(Whisper always encodes a 30 s window; medium 4.3 s, small 1.5 s but weak); **parakeet** = NVIDIA Parakeet-TDT-0.6B-v3
+through onnx-asr, int8: about 0.15 s per clip, English and Portuguese (25 European languages), no language label
+(the brain server detects Portuguese from the text). Default for Becky: --engine parakeet --quant int8.
+  ~/asr/venv/bin/pip install -q "onnx-asr[cpu,hub]"
+
+Run on the tower (venv from asr_setup.sh):
+  ~/asr/venv/bin/python ~/becky/becky_asr.py                          (service on 127.0.0.1:8094)
+  ~/asr/venv/bin/python ~/becky/becky_asr.py --file question.wav      (one 16 kHz mono WAV, no service)
+"""
+import argparse
+import json
+import os
+import sys
+import threading
+import time
+import wave
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+RATE = 16000
+LANGS = ("en", "pt")
+
+
+class Ear:
+    def __init__(self, model="large-v3-turbo", threads=8, beam=1, compute="int8"):
+        from faster_whisper import WhisperModel
+        t = time.time()
+        self.m = WhisperModel(model, device="cpu", compute_type=compute, cpu_threads=threads)
+        self.model = model
+        self.beam = beam
+        self.lock = threading.Lock()     # one question at a time
+        print("Whisper %s loaded in %.1f s (%s, %d threads, beam %d)" % (model, time.time() - t, compute, threads, beam),
+              flush=True)
+
+    def _run(self, audio, lang):
+        segments, info = self.m.transcribe(audio, language=lang, beam_size=self.beam, vad_filter=False,
+                                           condition_on_previous_text=False, without_timestamps=True)
+        segs = list(segments)
+        text = " ".join(s.text.strip() for s in segs).strip()
+        no_speech = max((s.no_speech_prob for s in segs), default=1.0)
+        return text, info, no_speech
+
+    def transcribe(self, pcm, lang=None, rate=RATE):
+        if len(pcm) % 2:
+            pcm = pcm[:-1]
+        audio = to_16k(pcm, rate)
+        with self.lock:
+            t = time.time()
+            text, info, no_speech = self._run(audio, lang)
+            got, prob = (lang, 1.0) if lang else (info.language, float(info.language_probability))
+            if not lang and got not in LANGS:
+                probs = dict(info.all_language_probs or [])
+                got = max(LANGS, key=lambda l: probs.get(l, 0.0))
+                prob = float(probs.get(got, 0.0))
+                print("[asr] heard language %r, using %r instead (p=%.2f)" % (info.language, got, prob), flush=True)
+                text, info, no_speech = self._run(audio, got)
+            ms = int((time.time() - t) * 1000)
+        return {"text": text, "lang": got, "lang_prob": round(prob, 3), "ms": ms,
+                "audio_ms": len(pcm) * 1000 // (rate * 2), "model": self.model, "no_speech": round(no_speech, 3)}
+
+
+def to_16k(pcm, rate):
+    """mono int16 bytes at 'rate' -> float32 numpy array at 16 kHz."""
+    import numpy as np
+    a = np.frombuffer(pcm, dtype="<i2")
+    if rate == RATE or a.size == 0:
+        return a.astype(np.float32) / 32768.0
+    try:
+        import av
+        frame = av.AudioFrame.from_ndarray(a.reshape(1, -1), format="s16", layout="mono")
+        frame.sample_rate = rate
+        res = av.AudioResampler(format="s16", layout="mono", rate=RATE)
+        frames = list(res.resample(frame)) + list(res.resample(None))
+        out = np.concatenate([f.to_ndarray().reshape(-1) for f in frames]) if frames else np.zeros(0, np.int16)
+        return out.astype(np.float32) / 32768.0
+    except Exception as exc:                      # no PyAV: plain linear interpolation (fine for speech)
+        print("[asr] PyAV resampling failed (%s), using linear interpolation" % exc, flush=True)
+        n = int(round(a.size * RATE / float(rate)))
+        x = np.linspace(0, a.size - 1, n)
+        return np.interp(x, np.arange(a.size), a.astype(np.float32)) / 32768.0
+
+
+class ParakeetEar:
+    """NVIDIA Parakeet-TDT-0.6B-v3 through onnx-asr on the CPU. Same interface as Ear."""
+
+    def __init__(self, quant="int8", threads=4):
+        import onnx_asr
+        t = time.time()
+        kw = {"quantization": quant} if quant else {}
+        try:
+            import onnxruntime as ort
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = threads
+            self.m = onnx_asr.load_model("nemo-parakeet-tdt-0.6b-v3", sess_options=opts, **kw)
+        except TypeError:
+            self.m = onnx_asr.load_model("nemo-parakeet-tdt-0.6b-v3", **kw)
+        self.model = "parakeet-tdt-0.6b-v3" + ("-" + quant if quant else "")
+        self.lock = threading.Lock()
+        print("Parakeet v3 (%s) loaded in %.1f s, %d threads" % (quant or "full", time.time() - t, threads), flush=True)
+
+    def transcribe(self, pcm, lang=None, rate=RATE):
+        if len(pcm) % 2:
+            pcm = pcm[:-1]
+        audio = to_16k(pcm, rate)
+        with self.lock:
+            t = time.time()
+            res = self.m.recognize(audio, sample_rate=RATE)
+            ms = int((time.time() - t) * 1000)
+        text = (getattr(res, "text", res) or "").strip()
+        return {"text": text, "lang": lang, "lang_prob": None, "ms": ms,
+                "audio_ms": len(pcm) * 1000 // (rate * 2), "model": self.model, "no_speech": None}
+
+
+def read_wav(path):
+    with wave.open(path, "rb") as w:
+        if w.getframerate() != RATE or w.getnchannels() != 1 or w.getsampwidth() != 2:
+            raise SystemExit("%s: need 16 kHz mono 16-bit (asr_check.py converts other files with ffmpeg)" % path)
+        return w.readframes(w.getnframes())
+
+
+def make_handler(ear):
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "BeckyASR/0.1"
+
+        def _send(self, code, obj):
+            data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            if self.path.split("?")[0] == "/health":
+                self._send(200, {"ok": True, "model": ear.model})
+            else:
+                self._send(404, {"error": "use POST /transcribe or GET /health"})
+
+        def do_POST(self):
+            path, _, query = self.path.partition("?")
+            if path != "/transcribe":
+                self._send(404, {"error": "use POST /transcribe"})
+                return
+            lang, rate = None, RATE
+            for part in query.split("&"):
+                k, _, v = part.partition("=")
+                if k == "lang" and v in LANGS:
+                    lang = v
+                elif k == "rate" and v.isdigit() and 8000 <= int(v) <= 48000:
+                    rate = int(v)
+            n = int(self.headers.get("Content-Length", "0"))
+            pcm = self.rfile.read(n) if n else b""
+            if len(pcm) < rate // 5:            # under 0.1 s
+                self._send(200, {"text": "", "lang": lang or "en", "lang_prob": 0.0, "ms": 0, "audio_ms": 0,
+                                 "model": ear.model, "no_speech": 1.0})
+                return
+            try:
+                r = ear.transcribe(pcm, lang, rate)
+            except Exception as exc:
+                print("[asr] failed: %s: %s" % (type(exc).__name__, exc), file=sys.stderr, flush=True)
+                self._send(500, {"error": "%s: %s" % (type(exc).__name__, exc)})
+                return
+            print("[asr] %d ms for %.1f s (%s, p=%s): %s" % (r["ms"], r["audio_ms"] / 1000.0, r["lang"], r["lang_prob"],
+                                                            r["text"][:100]), file=sys.stderr, flush=True)
+            self._send(200, r)
+
+        def log_message(self, fmt, *args):
+            pass
+
+    return Handler
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Becky's ears (faster-whisper) as a local service")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8094)
+    ap.add_argument("--engine", choices=("whisper", "parakeet"), default="whisper",
+                    help="whisper (faster-whisper, --model) or parakeet (Parakeet-TDT-0.6B-v3 via onnx-asr, --quant)")
+    ap.add_argument("--quant", default="int8", help="with --engine parakeet: int8 (default) or '' for the full model")
+    ap.add_argument("--model", default="large-v3-turbo",
+                    help="faster-whisper model name or folder (large-v3-turbo, small, medium, ...)")
+    ap.add_argument("--threads", type=int, default=min(8, os.cpu_count() or 4))
+    ap.add_argument("--beam", type=int, default=1, help="beam size (1 = greedy, fastest)")
+    ap.add_argument("--compute", default="int8", help="int8 (default), int8_float32, float32")
+    ap.add_argument("--file", nargs="*", default=[], help="transcribe these 16 kHz mono WAVs and exit")
+    ap.add_argument("--lang", choices=LANGS, default=None, help="with --file: force the language")
+    args = ap.parse_args()
+
+    if args.engine == "parakeet":
+        ear = ParakeetEar(args.quant or None, args.threads)
+    else:
+        ear = Ear(args.model, args.threads, args.beam, args.compute)
+    ear.transcribe(b"\x00\x00" * RATE)    # warm-up (1 s of silence)
+    if args.file:
+        for f in args.file:
+            r = ear.transcribe(read_wav(f), args.lang)
+            print("%-40s %5d ms  %4.1f s  %s %s  %s" % (os.path.basename(f), r["ms"], r["audio_ms"] / 1000.0, r["lang"],
+                                                       r["lang_prob"], r["text"]))
+        return
+    httpd = ThreadingHTTPServer((args.host, args.port), make_handler(ear))
+    print("Becky ASR on http://%s:%d (%s)" % (args.host, args.port, args.model), flush=True)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\nbye")
+
+
+if __name__ == "__main__":
+    main()

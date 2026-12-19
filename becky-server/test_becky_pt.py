@@ -72,6 +72,12 @@ class TopicTests(unittest.TestCase):
         self.assertEqual(P.fact_topics("Como está o ar aqui dentro?"), ["humidity", "co2"])
         self.assertEqual(P.fact_topics("Que horas são?"), ["time"])
         self.assertFalse(P.is_sensor("Qual é a altura do Pico da Neblina?"))   # a mountain, not the altitude here
+        # "Where are we?" phrasings heard on the device (2026-12-19): all sensor questions about the town
+        for q in ("Onde nós estamos?", "Onde estamos?", "Onde é que nós estamos?", "Onde a gente está?",
+                  "Qual é a nossa localização?", "Em que lugar estamos?", "Em que cidade estamos?"):
+            self.assertTrue(P.is_sensor(q), q)
+            self.assertIn("town", P.fact_topics(q), q)
+        self.assertFalse(P.is_sensor("Onde fica a Torre Eiffel?"))   # a place elsewhere, not where we are
 
     def test_facts_and_numbers(self):
         self.assertEqual(P.localize_facts("We are near Friedrichsdorf, Germany."), "We are near Friedrichsdorf, Alemanha.")

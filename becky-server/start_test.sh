@@ -14,7 +14,7 @@ line = re.sub(r"--log\s+\S+", "", line) + " --log /home/bottos/becky-test/becky_
 print(re.sub(r"\s+", " ", line).strip())
 EOF
 )
-[ $# -gt 0 ] && CMD="$CMD $*"     # extra options for the test only (e.g. a new feature not in the live unit yet)
+[ $# -gt 0 ] && CMD="$CMD$(printf ' %q' "$@")"   # extra options for the test only, quoted (a value may hold spaces)
 echo "test command: $CMD"
 tmux kill-session -t beckytest 2>/dev/null || true
 cd ~/becky-test

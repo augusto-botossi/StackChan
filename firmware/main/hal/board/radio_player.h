@@ -6,6 +6,11 @@
  * (OfflineAgentModule::handleMelottsFinished) the agent calls RadioPlayerStart(). The agent stays in State::Speaking
  * while the music plays (wake words and recognition results are ignored then), and a touch on the screen or the
  * head sensor stops it; the agent then returns to Idle (wake word).
+ *
+ * Speech mode (Phase 2, 2026-12-17): a Portuguese answer comes in Becky's own voice (Kitsune "emilia" on the Dell).
+ * The Dell adds the header X-Becky-Speech: pt; dell_brain.cc calls SpeechPlayerArm(); OfflineAgentModule::speakNow()
+ * then plays /speech/stream (same PCM format) instead of sending the text to MeloTTS. One request, no reconnects,
+ * a short prebuffer; it ends with the stream. Touch stops it like the radio.
  */
 #pragma once
 
@@ -19,6 +24,10 @@
 #define RADIO_STREAM_URL "http://192.168.50.100:8090/radio/stream"
 #endif
 
+#ifndef SPEECH_STREAM_URL
+#define SPEECH_STREAM_URL "http://192.168.50.100:8090/speech/stream"
+#endif
+
 // The Dell asked for the radio. Valid for 60 s (the announcement must be spoken first).
 void RadioPlayerArm();
 
@@ -29,10 +38,21 @@ bool RadioPlayerTakeArmed();
 // on_stopped is called once, from the player task, after everything has stopped (touch, stream lost, error).
 bool RadioPlayerStart(std::function<void()> on_stopped);
 
-// Asks the player to stop (safe from any task).
+// The Dell's answer comes in Becky's own voice (X-Becky-Speech header). Valid for 60 s.
+void SpeechPlayerArm();
+
+// True once if SpeechPlayerArm() was called less than 60 s ago; clears the flag.
+bool SpeechPlayerTakeArmed();
+
+// Plays /speech/stream once, on the CoreS3 speaker. Returns false if the player is busy or out of memory.
+// on_stopped(got_audio) is called once, from the player task; got_audio == false means nothing arrived (404, no Wi-Fi):
+// the caller then lets MeloTTS read the text.
+bool SpeechPlayerStart(std::function<void(bool got_audio)> on_stopped);
+
+// Asks the player to stop (safe from any task). Stops the radio and the speech alike.
 void RadioPlayerStop();
 
-bool RadioPlayerActive();
+bool RadioPlayerActive();  // radio or speech playing
 
 // Plays a short soft two-note chime on the CoreS3 speaker ("the Dell is still thinking"). Returns at once (own task).
 // Does nothing while the radio plays or while a chime is still sounding. Safe from any task; no Application audio service needed.

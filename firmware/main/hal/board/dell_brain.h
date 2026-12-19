@@ -9,6 +9,7 @@
 #pragma once
 #include <cmath>
 #include <string>
+#include <vector>
 
 // Stage 3: the Dell answers the real questions (handleAsrResult), with a fallback to the on-module LLM.
 // 0 = old behaviour, everything stays on the module.
@@ -48,6 +49,18 @@
 #define DELL_BRAIN_PS_EXPERIMENT 0  // the measurement is done (2026-11-17); set 1 to repeat it
 #endif
 
+// Phase 2 hearing (2026-12-19): send the question as audio (the CoreS3's own recording, mic_recorder) to the tower's
+// ears (POST /ask_audio) instead of the module's transcript. The module's text travels along and is the fallback: on
+// HTTP 503/404 (the tower's ears are off) the worker stops trying audio for DELL_BRAIN_EARS_RETRY_MS and uses
+// /ask_text with the module's text, as before. 0 = text only.
+#ifndef DELL_BRAIN_EARS
+#define DELL_BRAIN_EARS 1
+#endif
+
+#ifndef DELL_BRAIN_EARS_RETRY_MS
+#define DELL_BRAIN_EARS_RETRY_MS 600000  // 10 minutes
+#endif
+
 struct DellFacts {
     const char* town    = nullptr;
     const char* country = nullptr;
@@ -69,6 +82,10 @@ struct DellBrainResult {
     int first_data_ms = -1;     // until the first response bytes arrived
     std::string error;          // esp_err name or short reason when !ok
     std::string action;         // value of the X-Becky-Action response header ("radio_play"), empty if none
+    std::string speech;         // value of the X-Becky-Speech header ("pt": play /speech/stream), empty if none
+    std::string heard;          // /ask_audio: what the tower heard (X-Becky-Heard, percent-decoded)
+    std::string heard_lang;     // /ask_audio: "en" or "pt"
+    bool nothing_heard = false; // /ask_audio answered 204: the tower heard no words
 };
 
 // Blocking. Call only from a task, never from the UI/mooncake loop or the offline agent poll task.
@@ -84,6 +101,15 @@ void DellBrainStartBootTest();
 // (worker not ready, internal-module mode, worker still busy): the caller then uses the on-module LLM. When true, the
 // worker later calls GetHAL().deliverBrainResult(turn_id, ...) with the text to speak.
 bool DellBrainSubmit(uint32_t turn_id, const std::string& question);
+
+// Blocking, like DellBrainAsk: POST /ask_audio with mono 16-bit PCM at sample_rate, the facts and the module's text.
+DellBrainResult DellBrainAskAudio(const DellFacts& facts, const std::vector<int16_t>& pcm, int sample_rate,
+                                  const std::string& module_text, std::string& answer, int timeout_ms = 5000);
+
+// True when a recorded question should go to the tower's ears now (DELL_BRAIN_EARS, the worker is up, not in
+// internal-module mode, and the last /ask_audio did not say the ears are off). The agent then also sends questions the
+// module's Whisper did not catch (empty or "[Music]"), if its VAD heard speech.
+bool DellBrainEarsEnabled();
 
 // GET /health, true on HTTP 200. Blocking, Wi-Fi must be up.
 bool DellBrainHealth(int timeout_ms = 3000);

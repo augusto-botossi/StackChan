@@ -5,6 +5,7 @@
 #include "hal/hal.h"
 #include "place_lookup.h"
 #include "radio_player.h"
+#include "mic_recorder.h"
 
 #include <board.h>
 #include <wifi_manager.h>
@@ -19,6 +20,8 @@
 #include <freertos/queue.h>
 
 #include <atomic>
+#include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <strings.h>
 #include <new>
@@ -31,6 +34,10 @@
 
 #ifndef DELL_BRAIN_URL
 #define DELL_BRAIN_URL "http://192.168.50.100:8090/ask_text"
+#endif
+
+#ifndef DELL_BRAIN_AUDIO_URL
+#define DELL_BRAIN_AUDIO_URL "http://192.168.50.100:8090/ask_audio"
 #endif
 
 #ifndef DELL_BRAIN_ASK_TIMEOUT_MS
@@ -50,6 +57,9 @@ struct RxBuf {
     int64_t t_sent  = 0;
     int64_t t_first = 0;
     std::string action;  // X-Becky-Action response header
+    std::string speech;  // X-Becky-Speech response header
+    std::string heard;   // X-Becky-Heard (percent-encoded)
+    std::string heard_lang;
 };
 
 esp_err_t OnHttpEvent(esp_http_client_event_t* e)
@@ -66,6 +76,15 @@ esp_err_t OnHttpEvent(esp_http_client_event_t* e)
         case HTTP_EVENT_ON_HEADER:
             if (e->header_key && e->header_value && strcasecmp(e->header_key, "X-Becky-Action") == 0) {
                 rx->action = e->header_value;
+            }
+            if (e->header_key && e->header_value && strcasecmp(e->header_key, "X-Becky-Speech") == 0) {
+                rx->speech = e->header_value;
+            }
+            if (e->header_key && e->header_value && strcasecmp(e->header_key, "X-Becky-Heard") == 0) {
+                rx->heard = e->header_value;
+            }
+            if (e->header_key && e->header_value && strcasecmp(e->header_key, "X-Becky-Heard-Lang") == 0) {
+                rx->heard_lang = e->header_value;
             }
             break;
         case HTTP_EVENT_ON_DATA:
@@ -87,6 +106,8 @@ void AddNum(cJSON* obj, const char* key, double v)
     if (!std::isnan(v)) cJSON_AddNumberToObject(obj, key, v);
 }
 
+void AddFacts(cJSON* facts, const DellFacts& f);
+
 // Returns the request body, or empty string on allocation failure.
 std::string BuildBody(const DellFacts& f, const std::string& question)
 {
@@ -95,6 +116,59 @@ std::string BuildBody(const DellFacts& f, const std::string& question)
     cJSON_AddStringToObject(root.get(), "question", question.c_str());
     cJSON* facts = cJSON_AddObjectToObject(root.get(), "facts");
     if (!facts) return {};
+    AddFacts(facts, f);
+    char* raw = cJSON_PrintUnformatted(root.get());
+    if (!raw) return {};
+    std::string out(raw);
+    cJSON_free(raw);
+    return out;
+}
+
+// The facts alone as one line of JSON, for the X-Becky-Facts header of /ask_audio.
+std::string BuildFactsJson(const DellFacts& f)
+{
+    std::unique_ptr<cJSON, decltype(&cJSON_Delete)> facts(cJSON_CreateObject(), cJSON_Delete);
+    if (!facts) return "{}";
+    AddFacts(facts.get(), f);
+    char* raw = cJSON_PrintUnformatted(facts.get());
+    if (!raw) return "{}";
+    std::string out(raw);
+    cJSON_free(raw);
+    return out;
+}
+
+std::string PercentEncode(const std::string& in)
+{
+    static const char* hex = "0123456789ABCDEF";
+    std::string out;
+    for (unsigned char c : in) {
+        if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~' || c == ' ') {
+            out += (char)c;
+        } else {
+            out += '%';
+            out += hex[c >> 4];
+            out += hex[c & 15];
+        }
+    }
+    return out;
+}
+
+std::string PercentDecode(const std::string& in)
+{
+    std::string out;
+    for (size_t i = 0; i < in.size(); i++) {
+        if (in[i] == '%' && i + 2 < in.size() && isxdigit((unsigned char)in[i + 1]) && isxdigit((unsigned char)in[i + 2])) {
+            out += (char)strtol(in.substr(i + 1, 2).c_str(), nullptr, 16);
+            i += 2;
+        } else {
+            out += in[i];
+        }
+    }
+    return out;
+}
+
+void AddFacts(cJSON* facts, const DellFacts& f)
+{
     if (f.town) cJSON_AddStringToObject(facts, "town", f.town);
     if (f.country) cJSON_AddStringToObject(facts, "country", f.country);
     if (f.time) cJSON_AddStringToObject(facts, "time", f.time);
@@ -104,11 +178,6 @@ std::string BuildBody(const DellFacts& f, const std::string& question)
     AddNum(facts, "altitude_m", f.altitude_m);
     AddNum(facts, "lat", f.lat);
     AddNum(facts, "lon", f.lon);
-    char* raw = cJSON_PrintUnformatted(root.get());
-    if (!raw) return {};
-    std::string out(raw);
-    cJSON_free(raw);
-    return out;
 }
 
 void LogHeap(const char* when)
@@ -161,6 +230,7 @@ DellBrainResult DellBrainAsk(const DellFacts& facts, const std::string& question
     if (rx.t_sent) res.sent_ms = (int)((rx.t_sent - t0) / 1000);
     if (rx.t_first) res.first_data_ms = (int)((rx.t_first - t0) / 1000);
     res.action = rx.action;
+    res.speech = rx.speech;
 
     if (err != ESP_OK) {
         res.error = esp_err_to_name(err);
@@ -169,6 +239,72 @@ DellBrainResult DellBrainAsk(const DellFacts& facts, const std::string& question
     if (res.http_status != 200) {
         res.error  = "HTTP " + std::to_string(res.http_status);
         answer     = rx.data;  // keep the body: it may explain the error
+        return res;
+    }
+    answer = rx.data;
+    if (rx.truncated) ESP_LOGW(TAG, "answer truncated at %u bytes", (unsigned)kMaxAnswerBytes);
+    res.ok = !answer.empty();
+    if (!res.ok) res.error = "empty answer";
+    return res;
+}
+
+DellBrainResult DellBrainAskAudio(const DellFacts& facts, const std::vector<int16_t>& pcm, int sample_rate,
+                                  const std::string& module_text, std::string& answer, int timeout_ms)
+{
+    DellBrainResult res;
+    answer.clear();
+    const std::string facts_json = BuildFactsJson(facts);
+    const std::string module_enc = PercentEncode(module_text);
+    const std::string rate       = std::to_string(sample_rate);
+
+    RxBuf rx;
+    esp_http_client_config_t cfg = {};
+    cfg.url                      = DELL_BRAIN_AUDIO_URL;
+    cfg.method                   = HTTP_METHOD_POST;
+    cfg.timeout_ms               = timeout_ms;
+    cfg.event_handler            = OnHttpEvent;
+    cfg.user_data                = &rx;
+    cfg.disable_auto_redirect    = true;
+    cfg.keep_alive_enable        = false;
+    cfg.buffer_size_tx           = 2048;  // the facts header can be a few hundred bytes
+
+    const int64_t t0 = esp_timer_get_time();
+    rx.t0            = t0;
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (!client) {
+        res.error = "esp_http_client_init failed";
+        return res;
+    }
+    esp_http_client_set_header(client, "Content-Type", "application/octet-stream");
+    esp_http_client_set_header(client, "X-Becky-Facts", facts_json.c_str());
+    esp_http_client_set_header(client, "X-Becky-Rate", rate.c_str());
+    if (!module_enc.empty()) esp_http_client_set_header(client, "X-Becky-Module-Text", module_enc.c_str());
+    esp_http_client_set_post_field(client, reinterpret_cast<const char*>(pcm.data()), (int)(pcm.size() * sizeof(int16_t)));
+
+    const esp_err_t err = esp_http_client_perform(client);
+    res.http_status     = esp_http_client_get_status_code(client);
+    esp_http_client_cleanup(client);
+    res.total_ms = (int)((esp_timer_get_time() - t0) / 1000);
+    if (rx.t_conn) res.connect_ms = (int)((rx.t_conn - t0) / 1000);
+    if (rx.t_sent) res.sent_ms = (int)((rx.t_sent - t0) / 1000);
+    if (rx.t_first) res.first_data_ms = (int)((rx.t_first - t0) / 1000);
+    res.action     = rx.action;
+    res.speech     = rx.speech;
+    res.heard      = PercentDecode(rx.heard);
+    res.heard_lang = rx.heard_lang;
+
+    if (err != ESP_OK) {
+        res.error = esp_err_to_name(err);
+        return res;
+    }
+    if (res.http_status == 204) {
+        res.nothing_heard = true;
+        res.error         = "the tower heard no words";
+        return res;
+    }
+    if (res.http_status != 200) {
+        res.error = "HTTP " + std::to_string(res.http_status);
+        answer    = rx.data;
         return res;
     }
     answer = rx.data;
@@ -228,8 +364,12 @@ namespace {
 
 struct Job {
     uint32_t turn_id;
-    std::string question;
+    std::string question;                          // the module's transcript ("" if it heard nothing usable)
+    std::shared_ptr<std::vector<int16_t>> audio;   // the CoreS3's recording of the question (mic_recorder), or null
+    int audio_rate = 0;
 };
+
+std::atomic<int64_t> g_ears_off_until_ms{0};  // /ask_audio said 503/404: text only until then
 
 QueueHandle_t g_queue = nullptr;            // one slot, holds a Job*
 std::atomic<bool> g_ready{false};           // the worker finished its start-up Wi-Fi attempt
@@ -269,37 +409,74 @@ DellFacts CollectFacts()
     return f;
 }
 
+// A successful answer: arm the radio / Becky's own voice and hand the text to the agent.
+void DeliverAnswer(const Job& job, const DellBrainResult& r, const std::string& answer, int elapsed)
+{
+    ESP_LOGI(TAG, "turn %u OK total=%d (request %d, connect %d, first_data %d) ms answer=\"%s\"",
+             (unsigned)job.turn_id, elapsed, r.total_ms, r.connect_ms, r.first_data_ms, answer.c_str());
+    g_failures = 0;
+    if (r.action == "radio_play") {
+        ESP_LOGI(TAG, "turn %u: the Dell asks for the radio", (unsigned)job.turn_id);
+        RadioPlayerArm();  // the agent starts the stream when the announcement has been spoken
+    }
+    if (!r.speech.empty()) {
+        ESP_LOGI(TAG, "turn %u: the answer comes in Becky's own voice (%s)", (unsigned)job.turn_id, r.speech.c_str());
+        SpeechPlayerArm();  // speakNow() plays /speech/stream instead of MeloTTS
+    }
+    GetHAL().deliverBrainResult(job.turn_id, answer, false);
+}
+
 void HandleJob(const Job& job)
 {
     const int64_t t0 = esp_timer_get_time();
     std::string answer;
     DellBrainResult r;
-    // Budget: Wi-Fi wait <= 5 s, then one request (DELL_BRAIN_ASK_TIMEOUT_MS = 10 s per socket operation). The agent gives
-    // up after 25 s (OFFLINE_AGENT_EXT_TIMEOUT_MS).
-    if (EnsureWifi(5000)) {
-        DellFacts facts = CollectFacts();
-        r               = DellBrainAsk(facts, job.question, answer, DELL_BRAIN_ASK_TIMEOUT_MS);
-    } else {
+    // Budget: Wi-Fi wait <= 5 s, then one or two requests (DELL_BRAIN_ASK_TIMEOUT_MS = 10 s per socket operation). The
+    // agent gives up after 25 s (OFFLINE_AGENT_EXT_TIMEOUT_MS).
+    if (!EnsureWifi(5000)) {
         r.error = "no Wi-Fi";
+    } else {
+        DellFacts facts = CollectFacts();
+        bool asked = false;
+        // 1. The tower's ears: the recording, with the module's text alongside (Phase 2 hearing).
+        if (job.audio && !job.audio->empty() && DellBrainEarsEnabled()) {
+            r = DellBrainAskAudio(facts, *job.audio, job.audio_rate, job.question, answer, DELL_BRAIN_ASK_TIMEOUT_MS);
+            ESP_LOGI(TAG, "turn %u: /ask_audio %u KB at %d Hz -> http %d in %d ms, heard (%s) \"%s\", module heard \"%s\"",
+                     (unsigned)job.turn_id, (unsigned)(job.audio->size() * 2 / 1024), job.audio_rate, r.http_status,
+                     r.total_ms, r.heard_lang.c_str(), r.heard.c_str(), job.question.c_str());
+            if (r.ok) {
+                DeliverAnswer(job, r, answer, (int)((esp_timer_get_time() - t0) / 1000));
+                return;
+            }
+            if (r.nothing_heard && job.question.empty()) {
+                ESP_LOGI(TAG, "turn %u: neither the tower nor the module heard words - back to listening",
+                         (unsigned)job.turn_id);
+                GetHAL().deliverBrainResult(job.turn_id, "", false);  // empty answer + empty question = nothing heard
+                return;
+            }
+            if (r.http_status == 503 || r.http_status == 404) {
+                g_ears_off_until_ms = esp_timer_get_time() / 1000 + DELL_BRAIN_EARS_RETRY_MS;
+                ESP_LOGW(TAG, "the tower's ears are off (http %d) - text only for the next %d min", r.http_status,
+                         DELL_BRAIN_EARS_RETRY_MS / 60000);
+            }
+            asked = job.question.empty();  // no module text: nothing to fall back on (r keeps the audio error)
+        }
+        // 2. The module's transcript, as before (also the fallback when the ears failed or heard nothing).
+        if (!asked && !job.question.empty()) {
+            r = DellBrainAsk(facts, job.question, answer, DELL_BRAIN_ASK_TIMEOUT_MS);
+        }
     }
     const int elapsed = (int)((esp_timer_get_time() - t0) / 1000);
 
     if (r.ok) {
-        ESP_LOGI(TAG, "turn %u OK total=%d (request %d, connect %d, first_data %d) ms answer=\"%s\"",
-                 (unsigned)job.turn_id, elapsed, r.total_ms, r.connect_ms, r.first_data_ms, answer.c_str());
-        g_failures = 0;
-        if (r.action == "radio_play") {
-            ESP_LOGI(TAG, "turn %u: the Dell asks for the radio", (unsigned)job.turn_id);
-            RadioPlayerArm();  // the agent starts the stream when the announcement has been spoken
-        }
-        GetHAL().deliverBrainResult(job.turn_id, answer, false);
+        DeliverAnswer(job, r, answer, elapsed);
         return;
     }
 
     g_failures++;
     ESP_LOGW(TAG, "turn %u FAILED after %d ms: %s (http %d) - consecutive failures %d of %d", (unsigned)job.turn_id,
              elapsed, r.error.c_str(), r.http_status, g_failures, DELL_BRAIN_FAILURES_BEFORE_FALLBACK);
-    if (g_failures >= DELL_BRAIN_FAILURES_BEFORE_FALLBACK) {
+    if (g_failures >= DELL_BRAIN_FAILURES_BEFORE_FALLBACK && !job.question.empty()) {
         g_failures = 0;
         g_internal_mode = true;
         ESP_LOGW(TAG, "switching to the internal module LLM%s",
@@ -354,11 +531,21 @@ void AssistantTask(void*)
 
 }  // namespace
 
+bool DellBrainEarsEnabled()
+{
+    return DELL_BRAIN_EARS && g_ready && !g_internal_mode && esp_timer_get_time() / 1000 >= g_ears_off_until_ms.load();
+}
+
 bool DellBrainSubmit(uint32_t turn_id, const std::string& question)
 {
     if (!g_ready || g_internal_mode || !g_queue) return false;
-    Job* job = new (std::nothrow) Job{turn_id, question};
+    Job* job = new (std::nothrow) Job{turn_id, question, nullptr, 0};
     if (!job) return false;
+    job->audio = MicRecorderTake(job->audio_rate);  // the agent kept the recording of this question (or nothing)
+    if (question.empty() && (!job->audio || job->audio->empty())) {
+        delete job;
+        return false;
+    }
     if (xQueueSend(g_queue, &job, 0) != pdTRUE) {  // a previous question is still in flight
         delete job;
         return false;
@@ -386,6 +573,7 @@ bool DellBrainHealth(int timeout_ms)
 
 bool DellBrainSubmit(uint32_t, const std::string&) { return false; }
 bool DellBrainHealth(int) { return false; }
+bool DellBrainEarsEnabled() { return false; }
 
 #endif  // DELL_BRAIN_ASSISTANT
 

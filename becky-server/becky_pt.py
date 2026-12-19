@@ -231,11 +231,11 @@ def is_open(question):
 
 
 _SENSOR_RX = re.compile(r"\b(temperatura|graus|quente|frio|calor|umidade|úmido|co2|carbono|o ar|ventila\w*|janelas?|"
-                        r"onde estamos|em que cidade|que cidade|altitude|nível do mar|coordenadas|latitude|longitude|"
+                        r"onde (?:é que )?(?:nós )?estamos|onde (?:é que )?a gente (?:está|esta|tá|ta)|onde (?:eu )?estou|em que lugar|que lugar|localização|localizacao|em que cidade|que cidade|altitude|nível do mar|coordenadas|latitude|longitude|"
                         r"que horas|horas são|que hora)\b")
 PT_TOPIC_PATTERNS = {
     "coordinates": r"\b(coordenadas?|latitude|longitude|gps)\b",
-    "town": r"\b(onde estamos|que cidade|em que cidade|cidade|lugar|localização|perto)\b",
+    "town": r"\b(onde (?:é que )?(?:nós )?estamos|onde (?:é que )?a gente (?:está|esta|tá|ta)|onde (?:eu )?estou|em que lugar|que lugar|localização|localizacao|que cidade|em que cidade|cidade|lugar|perto)\b",
     "temperature": r"\b(temperatura|graus?|quente|frio|calor|fresco|casaco|confortável)\b",
     "humidity": r"\b(umidade|úmido|seco|abafado)\b",
     "co2": r"\b(co2|carbono|o ar|ar|abafado|ventila\w*|janelas?|respir\w*)\b",
@@ -416,7 +416,8 @@ def status_pt(tasks, facts):
     parts = [time_sentence(tasks.now())]
     if facts.get("town"):
         where = facts["town"] + (", " + facts["country"] if facts.get("country") else "")
-        parts.append("Estamos perto de %s." % localize_facts(where))
+        parts.append(("Estamos em casa, em %s." if facts.get("at_home") else "Estamos perto de %s.")
+                     % localize_facts(where))
     if facts.get("temperature_c") is not None:
         parts.append("A temperatura é de %s graus." % _num_pt(facts["temperature_c"]))
     if facts.get("humidity_pct") is not None:
