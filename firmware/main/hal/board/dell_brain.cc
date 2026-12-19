@@ -6,6 +6,7 @@
 #include "place_lookup.h"
 #include "radio_player.h"
 #include "mic_recorder.h"
+#include "ram_report.h"
 
 #include <board.h>
 #include <wifi_manager.h>
@@ -21,6 +22,7 @@
 
 #include <atomic>
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <strings.h>
@@ -281,7 +283,13 @@ DellBrainResult DellBrainAskAudio(const DellFacts& facts, const std::vector<int1
     if (!module_enc.empty()) esp_http_client_set_header(client, "X-Becky-Module-Text", module_enc.c_str());
     esp_http_client_set_post_field(client, reinterpret_cast<const char*>(pcm.data()), (int)(pcm.size() * sizeof(int16_t)));
 
+    RamReportWindowStart();  // diagnostic: the lowest free internal RAM during this upload + answer
     const esp_err_t err = esp_http_client_perform(client);
+    {
+        char what[48];
+        snprintf(what, sizeof(what), "/ask_audio %u KB", (unsigned)(pcm.size() * sizeof(int16_t) / 1024));
+        RamReportWindowEnd(what);
+    }
     res.http_status     = esp_http_client_get_status_code(client);
     esp_http_client_cleanup(client);
     res.total_ms = (int)((esp_timer_get_time() - t0) / 1000);
@@ -618,6 +626,14 @@ static void PowerLogTask(void*)
             last_print_ms = now_ms;
             vbus_min = vsys_min = vbat_min = 99999;
         }
+#if RAM_REPORT
+        // Diagnostic: where the internal RAM goes; 60 s after boot, then every 5 minutes.
+        static int64_t next_ram_report_ms = 60000;
+        if (now_ms >= next_ram_report_ms) {
+            RamReportFull(next_ram_report_ms == 60000 ? "60 s after boot" : "every 5 minutes");
+            next_ram_report_ms = now_ms + 300000;
+        }
+#endif
         vTaskDelay(pdMS_TO_TICKS(200));
     }
 }
