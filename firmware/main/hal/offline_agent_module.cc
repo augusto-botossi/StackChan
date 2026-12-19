@@ -1,6 +1,8 @@
 // offline_agent_module.cc
 #include "offline_agent_module.h"
 #include "board/radio_player.h"
+#include "board/mic_recorder.h"
+#include "board/dell_brain.h"
 #include "board/hal_bridge.h"
 #include <assets/assets.h>
 
@@ -129,6 +131,13 @@ void OfflineAgentModule::setState(State newState)
     if (newState == _state) return;
     State old = _state;
     _state = newState;
+    // Becky's own recording of the question (tower's ears): on while she listens. Processing keeps it (handleAsrResult
+    // has already kept the utterance with MicRecorderFinish()); any other state drops it.
+    if (newState == State::Listening || newState == State::FollowUp) {
+        MicRecorderStart();
+    } else if (newState != State::Processing) {
+        MicRecorderCancel();
+    }
     if (_state_change_cb) {
         _state_change_cb(old, newState);
     }
@@ -407,6 +416,26 @@ void OfflineAgentModule::speakNow(const std::string& raw)
     if (_speech_text_cb) _speech_text_cb(text);
     mclog::tagInfo(_tag, "speakNow 2/4: unlink");
     sendLinkAction("unlink", _melotts_work_id, _llm_work_id);
+    if (SpeechPlayerTakeArmed()) {
+        // The Dell is making this answer in Becky's own voice: play it on the CoreS3 speaker instead of MeloTTS. The
+        // player's end ends the turn (update()), so the MeloTTS timer is off.
+        _own_voice_text      = text;
+        _own_voice_ended     = false;
+        _own_voice_got_audio = false;
+        _estimated_speech_ms = 0;
+        if (SpeechPlayerStart([this](bool got_audio) {
+                _own_voice_got_audio = got_audio;
+                _own_voice_ended     = true;
+            })) {
+            _own_voice_active = true;
+            mclog::tagInfo(_tag, "speakNow 3/4: Becky's own voice (/speech/stream on the CoreS3 speaker)");
+            setState(State::Speaking);
+            mclog::tagInfo(_tag, "speakNow done");
+            return;
+        }
+        mclog::tagError(_tag, "Could not start the speech player - the module reads the text");
+        _estimated_speech_ms = est > 90000 ? 90000 : est;
+    }
     mclog::tagInfo(_tag, "speakNow 3/4: melotts input");
     sendMelottsInference(text);
     mclog::tagInfo(_tag, "speakNow 4/4: state -> Speaking");
@@ -944,6 +973,24 @@ void OfflineAgentModule::update()
         setState(State::Idle);
     }
 
+    // An answer in Becky's own voice has ended (or never arrived).
+    if (_own_voice_active && _own_voice_ended.load()) {
+        _own_voice_active = false;
+        _own_voice_ended  = false;
+        if (_own_voice_got_audio.load()) {
+            mclog::tagInfo(_tag, "Own-voice answer finished");
+            handleMelottsFinished(true);  // same end as MeloTTS: radio if armed, else the follow-up window
+        } else {
+            mclog::tagError(_tag, "No audio from /speech/stream - the module reads the text instead");
+            uint32_t est = estimate_speech_ms(_own_voice_text);
+            if (kFinishHelperInstalled || _helper_signal_seen) est += est / 2 + 6000;
+            _estimated_speech_ms = est > 90000 ? 90000 : est;
+            _llm_finished_ms     = esp_timer_get_time() / 1000;
+            sendMelottsInference(_own_voice_text);
+        }
+        _own_voice_text.clear();
+    }
+
     // A turn spoken with requestSpeak() has ended (state left Speaking): link melotts back to the LLM shortly.
     if (_explicit_speech_turn && _state != State::Speaking) {
         _explicit_speech_turn = false;
@@ -1001,7 +1048,11 @@ void OfflineAgentModule::update()
                 _ext_pending = false;
                 mclog::tagInfo(_tag, "External brain answered turn {} after {} ms (run_local={}): {}", id,
                                ext_now - _ext_started_ms, run_local, speak);
-                if (speak.empty()) {
+                if (speak.empty() && _ext_question.empty()) {
+                    // Audio-only turn and the tower heard no words either: like "nothing said".
+                    mclog::tagInfo(_tag, "Nobody heard words in turn {} - back to idle", id);
+                    setState(State::Idle);
+                } else if (speak.empty()) {
                     processWithLocalLlm(_ext_question);
                 } else {
                     if (run_local) _local_after_speech = _ext_question;
@@ -1190,6 +1241,7 @@ void OfflineAgentModule::handleVadState(bool speechActive)
 {
     _vad_active = speechActive;
     _vad_changed_ms = esp_timer_get_time() / 1000;
+    MicRecorderVad(speechActive);
     // Temporary diagnostic: testing whether Module LLM's mic picks up
     // Becky's OWN speaker output as speech activity (a classic acoustic
     // self-hearing/echo issue) - if a long response's duration estimate
@@ -1397,8 +1449,13 @@ void OfflineAgentModule::handleAsrResult(const std::string& text, bool finished)
                              // the second has finish=true).
     // Only in the follow-up window: that is where Becky's own speech can leak back in.
     bool is_echo = in_followup && looks_like_echo(text, _accumulated_llm_text);
-    bool nothing_said = text.empty() || is_whisper_hallucination(text) || is_echo;
+    bool module_heard_nothing = text.empty() || is_whisper_hallucination(text);
+    // Tower's ears (Phase 2 hearing): the module's English Whisper turns Portuguese into "[Music]" or "(crying)". If its
+    // VAD heard real speech, the CoreS3's recording still goes to the tower, with no module text.
+    bool audio_only = module_heard_nothing && !is_echo && DellBrainEarsEnabled() && MicRecorderHeardSpeech();
+    bool nothing_said = (module_heard_nothing && !audio_only) || is_echo;
     if (nothing_said) {
+        MicRecorderResetMarks();  // the next utterance starts fresh (the recording itself goes on while listening)
         if (is_echo) {
             mclog::tagInfo(_tag, "Ignoring ASR result that repeats Becky's own last answer (echo): {}", text);
         } else if (is_whisper_hallucination(text)) {
@@ -1426,7 +1483,14 @@ void OfflineAgentModule::handleAsrResult(const std::string& text, bool finished)
         setState(State::Idle);
         return;
     }
-    mclog::tagInfo(_tag, "ASR result: {}", text);
+    const std::string question = audio_only ? std::string() : text;
+    const int kept_ms = MicRecorderFinish();
+    if (audio_only) {
+        mclog::tagInfo(_tag, "Module heard \"{}\" but its VAD heard speech - sending {} ms of audio to the tower", text,
+                       kept_ms);
+    } else {
+        mclog::tagInfo(_tag, "ASR result: {} ({} ms of audio kept for the tower)", text, kept_ms);
+    }
     setState(State::Processing);
     // Anchor point for the Step 2 duration-estimate redesign (see
     // update()) - the turn begins here, not when generation finishes.
@@ -1441,8 +1505,8 @@ void OfflineAgentModule::handleAsrResult(const std::string& text, bool finished)
     // External brain first (the Dell server), if one is registered and takes this question.
     if (_external_brain_cb) {
         _ext_turn_id++;
-        _ext_question = text;
-        if (_external_brain_cb(_ext_turn_id, text)) {
+        _ext_question = question;
+        if (_external_brain_cb(_ext_turn_id, question)) {
             _ext_pending = true;
             _ext_cue_played = false;
             _ext_started_ms = esp_timer_get_time() / 1000;
@@ -1451,7 +1515,16 @@ void OfflineAgentModule::handleAsrResult(const std::string& text, bool finished)
         }
         mclog::tagInfo(_tag, "External brain not used for this question - on-module LLM");
     }
-    processWithLocalLlm(text);
+    {
+        int unused_rate = 0;
+        MicRecorderTake(unused_rate);  // the tower is not used for this question: drop the kept recording
+    }
+    if (question.empty()) {  // audio only and the tower cannot take it: nothing for the module's LLM
+        mclog::tagInfo(_tag, "No words for the on-module LLM - back to idle");
+        setState(State::Idle);
+        return;
+    }
+    processWithLocalLlm(question);
 }
 
 // The part of handleAsrResult() that talks to the on-module LLM. State is already Processing.
