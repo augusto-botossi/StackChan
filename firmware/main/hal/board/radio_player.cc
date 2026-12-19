@@ -7,6 +7,7 @@
 
 #include "hal/hal.h"
 #include "hal_bridge.h"
+#include "ram_report.h"
 
 #include <board.h>
 #include <audio/audio_codec.h>
@@ -338,6 +339,7 @@ void PlayerRun()
     ESP_LOGI(TAG, "stopped (received %u KB, underruns %u; stack never used: rx %u, play %u, touch %u bytes)",
              (unsigned)(g_rx_bytes / 1024), (unsigned)g_underruns, WorkerStackFree(g_reader_worker),
              WorkerStackFree(g_player_worker), WorkerStackFree(g_watcher_worker));
+    RamReportWindowEnd(g_speech ? "speech playback" : "radio playback");
     auto cb = g_on_stopped;
     g_running = false;
     if (cb) cb();
@@ -418,6 +420,7 @@ static bool StartPlayer(const char* url, bool speech, std::function<void()> on_s
     g_user_volume = (int)GetHAL().getSpeakerVolume();
     g_play_volume = speech ? std::min(100, g_user_volume + kSpeechVolumeBoost) : g_user_volume;
     GetHAL().setSpeakerVolume((uint8_t)g_play_volume, false);
+    RamReportWindowStart();  // diagnostic: the lowest free internal RAM during this playback (ends in PlayerRun)
     ESP_LOGI(TAG, "starting %s: %s", speech ? "speech" : "radio", url);
     // The tasks already exist (above); waking them cannot fail. Each "done" flag is false while its task works.
     g_reader_done  = false;
