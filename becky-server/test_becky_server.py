@@ -1116,7 +1116,7 @@ class PortugueseStep2Tests(unittest.TestCase):
                 R.asked.append(q)
                 return "Playing Bossa Radio.", {"type": "radio_play", "name": "Bossa Radio", "stream": "/radio/stream"}
         out = self.ask("Toca uma bossa nova, por favor.", radio=R())
-        self.assertEqual(out["answer"], "Tocando Bossa Radio.")
+        self.assertEqual(out["answer"], "Tocando bossa nova.")
         self.assertEqual(out["action"]["type"], "radio_play")
         self.assertEqual(R.asked, ["play some bossa nova"])
 
@@ -1157,3 +1157,15 @@ class PortugueseStep2Tests(unittest.TestCase):
 
     def test_english_unchanged(self):
         self.assertEqual(self.ask("What time is it?")["answer"], "It is 9:00 AM.")
+
+
+class RadioRescueTests(unittest.TestCase):
+    def test_rescue(self):
+        import becky_server as bs
+        self.assertEqual(bs.radio_rescue("Tóqui 10.", " Talky Jess."), "Talky Jess.")
+        self.assertIsNone(bs.radio_rescue("Tóqui, jazz.", " Toki Jess.."))        # the tower's text is a command
+        self.assertIsNone(bs.radio_rescue("Who was Machado de Assis?", "who was killed by the Nazis"))
+        self.assertIsNone(bs.radio_rescue("Play G.I.S.", ""))
+        self.assertTrue(bs.is_play_command("Tóqui, jazz."))
+        self.assertTrue(bs.is_play_command("Blade Jess."))
+

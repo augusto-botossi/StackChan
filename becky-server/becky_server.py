@@ -625,6 +625,27 @@ def parse_choice(text):
     return n - 1 if n >= 1 else None
 
 
+def is_play_command(text):
+    """A radio play request in English or Portuguese (forgiving: becky_radio.fix_misheard, becky_pt._fix_play)."""
+    if not text or becky_radio is None:
+        return False
+    if becky_radio.looks_like_play(text):
+        return True
+    return becky_pt is not None and becky_pt.is_radio(text)
+
+
+def radio_rescue(heard, module_text):
+    """The tower's ears are better at questions, but a short "Toque jazz" is sometimes heard better by the module
+    ("Tóqui 10." vs "Talky Jess.", 2026-12-20). The module's text when it is a play command and the tower's is not,
+    else None."""
+    if becky_hearing is None:
+        return None
+    alt = becky_hearing.clean_heard(module_text) if module_text else ""
+    if not alt or becky_hearing.foreign_script(alt) or is_play_command(heard):
+        return None
+    return alt if is_play_command(alt) else None
+
+
 class Becky:
     def __init__(self, model, ollama_url, system_prompt, temperature=0.0, num_predict=45,
                  timeout=30, think=None, log_path=None, tasks=None, radio=None, wiki=None, open_knowledge=False,
@@ -1018,7 +1039,9 @@ class Becky:
                 print("[radio] error: %s: %s" % (type(exc).__name__, exc), file=sys.stderr)
             if rhit:
                 text, action = rhit
-                r = dict(base, skill="radio", answer=P.radio_reply(text, said, getattr(self.radio, "playing_raw", None) if action else None),
+                r = dict(base, skill="radio", answer=P.radio_reply(text, said, getattr(self.radio, "playing_raw", None)
+                                                                 if action and command.startswith("play the radio station")
+                                                                 else None),
                          radio_command=command)
                 if action:
                     r["action"] = action
@@ -1249,15 +1272,18 @@ def make_handler(becky):
             # No Nagle delay: with small writes it waits for the device's (delayed) ACK and the stream crawls
             try:
                 self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                # A small send buffer caps the audio in flight to the device (as for /speech/stream, 2026-12-20)
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
             except OSError:
                 pass
             print("[radio] streaming %s (gain %.2f); %s" % (radio.playing, radio.gain, radio.last_info), file=sys.stderr)
             sent = [0]
             t0 = time.time()
 
-            def write(data):
+            def raw_write(data):
                 self.wfile.write(data)
                 sent[0] += len(data)
+            write = becky_radio.Pacer(raw_write)     # 1 KB pieces at 3x real time after a 100 ms burst
             try:
                 becky_radio.stream_pcm(radio.current_url, write, gain=radio.gain,
                                        log=lambda m: print("[radio] %s" % m, file=sys.stderr))
@@ -1351,6 +1377,18 @@ def make_handler(becky):
                 return
             text = becky_hearing.clean_heard(heard.get("text"))
             lang = heard.get("lang")
+            if text and becky_hearing.foreign_script(text):
+                # Still another script after the ASR's own fallback (2026-12-20): the module's English Whisper is
+                # the better guess then; without it, treat the clip as not understood.
+                alt = becky_hearing.clean_heard(module_text)
+                print("[ears] heard %r (another script) - using the module's text %r" % (text, alt), file=sys.stderr)
+                text = alt if alt and not becky_hearing.foreign_script(alt) else ""
+                lang = None
+            alt = radio_rescue(text, module_text)
+            if alt:
+                print("[ears] heard %r (no radio command) - the module's %r is one, using it" % (text, alt),
+                      file=sys.stderr)
+                text, lang = alt, None
             meta = {"heard": text, "raw": heard.get("text"), "lang": lang, "lang_prob": heard.get("lang_prob"),
                     "asr_ms": heard.get("ms"), "model": heard.get("model"), "module_text": module_text,
                     "facts": facts}   # what the device sent with the question (sensors, GPS)

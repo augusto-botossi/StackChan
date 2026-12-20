@@ -15,6 +15,11 @@ Design (decided with the user):
   Portuguese one; general knowledge reads the Portuguese Wikipedia first, then the English one (names)."""
 import re
 import unicodedata
+try:
+    from becky_radio import drop_repeats          # 'Piano Jazz Lounge Jazz Piano Lounge' -> 'Piano Jazz Lounge'
+except ImportError:
+    def drop_repeats(text):
+        return text
 
 REFUSAL_PT = "Não sei."
 FALLBACK_ERROR_PT = "Desculpe, meu cérebro não está respondendo agora."
@@ -692,8 +697,21 @@ _RADIO_FILLER = re.compile(r"\b(?:por favor|pra mim|para mim|voc[êe]|pode|poder
                            r"m[úu]sicas?|r[áa]dios?|esta[çc][ãa]o|can[çc][õo]es|can[çc][ãa]o|tipo)\b")
 
 
+# misheard "toque" at the start (the ears write "talky", "talkie", "tock", "dock and" ...), 2026-12-20
+_MISHEARD_PT = re.compile(r"^(?:talky|talkie|talki|toki|toqui|toky|toke|tock|tok|toc|talk|dock|doc)\s+(?:(?:and|e)\s+)?")
+
+
+def _fix_play(q):
+    # fold: Parakeet also writes "Tóqui, jazz." (accents); the misheard verb is one word, cut it from q itself
+    m = _MISHEARD_PT.match(fold(q)) and re.match(r"^\S+\s+(?:(?:and|e)\s+)?", q)
+    if not m:
+        return q
+    rest = re.sub(r"^(?:jess|jes|jas|jaz)\b", "jazz", q[m.end():])
+    return "toque " + rest if _MUSIC_PT.search(rest) else q
+
+
 def is_radio(question):
-    q = norm(question)
+    q = _fix_play(norm(question))
     return bool(_PLAY_PT.search(q) and _MUSIC_PT.search(q))
 
 
@@ -701,7 +719,7 @@ def radio_query(question):
     """(english_command, said_text): 'Toca uma bossa nova' -> ('play some bossa nova', 'bossa nova');
     'Toca música brasileira' -> ('play some brazilian music', 'música brasileira'); 'Liga o rádio' -> ('play some
     music', '')."""
-    q = norm(question)
+    q = _fix_play(norm(question))
     said = re.sub(r"\s+", " ", _RADIO_FILLER.sub(" ", q)).strip()
     said_full = re.sub(r"\s+", " ", re.sub(r"\b(?:por favor|pra mim|para mim|voc[êe]|pode|poderia|consegue|quero|"
                                            r"queria|gostaria|vamos|de ouvir|ouvir|toca|toque|tocar|coloca|coloque|"
@@ -731,7 +749,8 @@ def radio_query(question):
 def station_name_pt(raw, limit=40):
     """A station name for the Portuguese voice: accents kept, call signs and frequencies dropped, the part after
     ' - ' or ' | ' dropped. 'Antena 1 São Paulo SP ZYD823 94,7 MHz FM' -> 'Antena 1 São Paulo SP'. None = unusable."""
-    parts = [p for p in re.split(r"\s+[-|–—]\s+", raw or "") if p.strip()]
+    parts = [p for p in re.split(r"\s+(?:[-–—]|\|+)\s+|\s*\|\|\s*", raw or "") if p.strip()]
+    parts = [p for p in parts if p.count(",") < 2] or parts       # a tag list at the end ('Jazz, Piano, Lounge, ...')
     first = parts[0] if parts else ""
     if len(re.findall(r"[A-Za-zÀ-ÿ]", first)) < 3 and len(parts) > 1:
         first = parts[1]                                                   # '0R - MUSIC FOR SLEEP' -> the second part
@@ -745,14 +764,19 @@ def station_name_pt(raw, limit=40):
     n = re.sub(r"\s+", " ", n).strip(" -.")
     if len(n) > limit:
         n = n[:limit].rsplit(" ", 1)[0]
+    n = drop_repeats(n)
     return n if len(re.findall(r"[A-Za-zÀ-ÿ]", n)) >= 3 else None
 
 
 def radio_reply(english, said, raw_name=None):
-    """becky_radio's English reply -> Portuguese (raw_name: the directory's name, used when it cleans up well)."""
+    """becky_radio's English reply -> Portuguese. Becky says what was asked for ("Tocando bossa nova."); raw_name
+    (the directory's name) is passed only when a station was asked for by name."""
     m = re.match(r"Playing (.+)\.$", english or "")
     if m:
-        return "Tocando %s." % (station_name_pt(raw_name) or m.group(1))
+        if raw_name:
+            return "Tocando %s." % (station_name_pt(raw_name) or said or m.group(1))
+        what = re.sub(r"^(?:r[áa]dios?|esta[çc][ãa]o|esta[çc][õo]es)(?:\s+(?:de|do|da|com))?\s*", "", said or "")
+        return "Tocando %s." % (what or "música")          # 'rádio de jazz' -> 'jazz', 'rádio' -> 'música'
     if (english or "").startswith("I could not find a station"):
         return "Não encontrei uma estação para %s." % (said or "isso")
     if (english or "").startswith("I cannot reach the radio directory"):
