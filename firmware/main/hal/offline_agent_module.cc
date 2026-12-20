@@ -1063,7 +1063,8 @@ void OfflineAgentModule::update()
                                 _ext_turn_id, (int)_state);
             }
         } else if (_ext_pending && _state == State::Processing && ext_now - _ext_started_ms > OFFLINE_AGENT_EXT_TIMEOUT_MS) {
-            // Safety net, shorter than the LLM stall watchdog (20 s): the worker should have answered long ago.
+            // Outer safety net (the LLM stall watchdog is off while _ext_pending): the worker gives up within ~21 s
+            // (Wi-Fi wait 5 s + a hung tower 2 x 8 s) and delivers its own message, so this should never fire.
             mclog::tagError(_tag, "External brain did not answer within {} ms", (int)OFFLINE_AGENT_EXT_TIMEOUT_MS);
             _ext_pending = false;
             speakNow("I cannot reach the server.");
@@ -1084,7 +1085,9 @@ void OfflineAgentModule::update()
     // would ever end such a turn. Normal gaps are tiny (first token ~1.7s with Int4, ~3.6s with p256, then
     // ~0.2s per token); even a runaway generation keeps streaming, so it never
     // trips this - it only catches a genuine stall.
-    if ((_state == State::Processing || _state == State::Speaking) && !_llm_turn_finished) {
+    // Not while a tower turn is pending: it has its own net (OFFLINE_AGENT_EXT_TIMEOUT_MS, 25 s), and this 20 s watchdog
+    // used to abandon it first, so the tower's failure message arrived "late" and Becky said nothing (2026-12-19).
+    if ((_state == State::Processing || _state == State::Speaking) && !_llm_turn_finished && !_ext_pending) {
         constexpr uint32_t kLlmStallTimeoutMs = 20000;
         uint32_t stall_now = esp_timer_get_time() / 1000;
         if (stall_now - _last_llm_activity_ms > kLlmStallTimeoutMs) {
