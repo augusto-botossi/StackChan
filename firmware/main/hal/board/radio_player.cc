@@ -49,7 +49,7 @@ constexpr int    kSpeechGiveUpSilenceMs = 15000;
 // Becky's own voice (Kitsune, already near full scale on the tower: peak 0.84) plays this many volume steps
 // above the user's speaker volume, capped at 100, so it matches MeloTTS on the module. The radio keeps the
 // user's volume; the setting itself is never changed. 0 = same as the radio.
-constexpr int kSpeechVolumeBoost = 10;
+constexpr int kSpeechVolumeBoost = 20;  // was 10; 2026-12-20: pt still sounded quieter than MeloTTS
 constexpr int    kSpeechTailMs          = 150;    // silence after the last word, so the codec does not clip it
 
 std::atomic<int64_t> g_armed_at_ms{0};
