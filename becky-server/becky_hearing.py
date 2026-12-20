@@ -27,6 +27,16 @@ _CREDITS = re.compile(r"(?:legendas? (?:pela|por)|amara\.org|inscreva-se|obrigad
                       r"subtitles by|thanks? for watching|please subscribe)", re.I)
 
 
+def foreign_script(text):
+    """True if the text has letters outside the Latin script (English and Portuguese only use Latin letters, accents
+    included). 2026-12-20: Parakeet v3 picks its language itself and wrote "Play some jazz" as "Плей сам яз."."""
+    import unicodedata
+    for ch in text or "":
+        if ch.isalpha() and not unicodedata.name(ch, "").startswith("LATIN"):
+            return True
+    return False
+
+
 def clean_heard(text):
     """The transcript, or "" if it is only noise tags, subtitle credits or punctuation."""
     t = (text or "").strip()

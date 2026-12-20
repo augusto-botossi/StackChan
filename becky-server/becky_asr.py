@@ -16,11 +16,14 @@ Engines (2026-12-19, measured on the tower's CPU on 30 test clips): whisper larg
 (Whisper always encodes a 30 s window; medium 4.3 s, small 1.5 s but weak); **parakeet** = NVIDIA Parakeet-TDT-0.6B-v3
 through onnx-asr, int8: about 0.15 s per clip, English and Portuguese (25 European languages), no language label
 (the brain server detects Portuguese from the text). Default for Becky: --engine parakeet --quant int8.
+Parakeet picks its language itself among 25: a short question can come out in another script ("Play some jazz" ->
+"Плей сам яз.", 2026-12-20). Such a clip is heard again by faster-whisper --fallback-model (default small, about
+1.5 s, language limited to English and Portuguese); "" turns the fallback off.
   ~/asr/venv/bin/pip install -q "onnx-asr[cpu,hub]"
 
 Run on the tower (venv from asr_setup.sh):
   ~/asr/venv/bin/python ~/becky/becky_asr.py                          (service on 127.0.0.1:8094)
-  ~/asr/venv/bin/python ~/becky/becky_asr.py --file question.wav      (one 16 kHz mono WAV, no service)
+  ~/asr/venv/bin/python ~/becky/becky_asr.py --engine parakeet --file question.wav   (mono WAVs, any rate, no service)
 """
 import argparse
 import json
@@ -94,10 +97,21 @@ def to_16k(pcm, rate):
         return np.interp(x, np.arange(a.size), a.astype(np.float32)) / 32768.0
 
 
-class ParakeetEar:
-    """NVIDIA Parakeet-TDT-0.6B-v3 through onnx-asr on the CPU. Same interface as Ear."""
+def foreign_script(text):
+    try:
+        from becky_hearing import foreign_script as f   # stdlib only, next to this file
+        return f(text)
+    except ImportError:
+        import unicodedata
+        return any(ch.isalpha() and not unicodedata.name(ch, "").startswith("LATIN") for ch in text or "")
 
-    def __init__(self, quant="int8", threads=4):
+
+class ParakeetEar:
+    """NVIDIA Parakeet-TDT-0.6B-v3 through onnx-asr on the CPU. Same interface as Ear. fallback: an Ear (Whisper,
+    English/Portuguese only) for clips Parakeet writes in another script."""
+
+    def __init__(self, quant="int8", threads=4, fallback=None):
+        self.fallback = fallback
         import onnx_asr
         t = time.time()
         kw = {"quantization": quant} if quant else {}
@@ -121,15 +135,24 @@ class ParakeetEar:
             res = self.m.recognize(audio, sample_rate=RATE)
             ms = int((time.time() - t) * 1000)
         text = (getattr(res, "text", res) or "").strip()
+        if self.fallback is not None and foreign_script(text):
+            r = self.fallback.transcribe(pcm, lang, rate)
+            print("[asr] Parakeet wrote %r (another script) - Whisper %s heard %r (%s, %d ms)"
+                  % (text, self.fallback.model, r["text"], r["lang"], r["ms"]), flush=True)
+            r["ms"] += ms
+            r["model"] = "%s>%s" % (self.model, self.fallback.model)
+            r["first_try"] = text
+            return r
         return {"text": text, "lang": lang, "lang_prob": None, "ms": ms,
                 "audio_ms": len(pcm) * 1000 // (rate * 2), "model": self.model, "no_speech": None}
 
 
 def read_wav(path):
+    """-> (16-bit mono PCM, sample rate). Any rate (the saved clips are 24 kHz); transcribe() resamples."""
     with wave.open(path, "rb") as w:
-        if w.getframerate() != RATE or w.getnchannels() != 1 or w.getsampwidth() != 2:
-            raise SystemExit("%s: need 16 kHz mono 16-bit (asr_check.py converts other files with ffmpeg)" % path)
-        return w.readframes(w.getnframes())
+        if w.getnchannels() != 1 or w.getsampwidth() != 2:
+            raise SystemExit("%s: need mono 16-bit (asr_check.py converts other files with ffmpeg)" % path)
+        return w.readframes(w.getnframes()), w.getframerate()
 
 
 def make_handler(ear):
@@ -191,6 +214,9 @@ def main():
     ap.add_argument("--engine", choices=("whisper", "parakeet"), default="whisper",
                     help="whisper (faster-whisper, --model) or parakeet (Parakeet-TDT-0.6B-v3 via onnx-asr, --quant)")
     ap.add_argument("--quant", default="int8", help="with --engine parakeet: int8 (default) or '' for the full model")
+    ap.add_argument("--fallback-model", default="small",
+                    help="with --engine parakeet: faster-whisper model for clips Parakeet writes in another script "
+                         "(default small; '' = no fallback)")
     ap.add_argument("--model", default="large-v3-turbo",
                     help="faster-whisper model name or folder (large-v3-turbo, small, medium, ...)")
     ap.add_argument("--threads", type=int, default=min(8, os.cpu_count() or 4))
@@ -201,18 +227,22 @@ def main():
     args = ap.parse_args()
 
     if args.engine == "parakeet":
-        ear = ParakeetEar(args.quant or None, args.threads)
+        fallback = Ear(args.fallback_model, args.threads, args.beam, args.compute) if args.fallback_model else None
+        ear = ParakeetEar(args.quant or None, args.threads, fallback)
     else:
         ear = Ear(args.model, args.threads, args.beam, args.compute)
     ear.transcribe(b"\x00\x00" * RATE)    # warm-up (1 s of silence)
     if args.file:
         for f in args.file:
-            r = ear.transcribe(read_wav(f), args.lang)
+            pcm, rate = read_wav(f)
+            r = ear.transcribe(pcm, args.lang, rate)
             print("%-40s %5d ms  %4.1f s  %s %s  %s" % (os.path.basename(f), r["ms"], r["audio_ms"] / 1000.0, r["lang"],
                                                        r["lang_prob"], r["text"]))
         return
     httpd = ThreadingHTTPServer((args.host, args.port), make_handler(ear))
-    print("Becky ASR on http://%s:%d (%s)" % (args.host, args.port, args.model), flush=True)
+    name = ("Parakeet v3 %s, fallback Whisper %s" % (args.quant or "full", args.fallback_model or "none")
+            if args.engine == "parakeet" else "Whisper %s" % args.model)
+    print("Becky ASR on http://%s:%d (%s)" % (args.host, args.port, name), flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

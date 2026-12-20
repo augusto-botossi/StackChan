@@ -179,3 +179,14 @@ class AskAudioTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ScriptTests(unittest.TestCase):
+    def test_foreign_script(self):
+        import becky_hearing as H
+        self.assertTrue(H.foreign_script("Плей сам яз."))
+        self.assertTrue(H.foreign_script("Play some джаз"))
+        self.assertFalse(H.foreign_script("Play some jazz."))
+        self.assertFalse(H.foreign_script("Onde nós estamos? Ação, pão, Gonçalves."))
+        self.assertFalse(H.foreign_script("It is 12:14 PM."))
+        self.assertFalse(H.foreign_script(""))

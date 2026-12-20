@@ -19,6 +19,7 @@ import json
 import math
 import os
 import re
+import unicodedata
 import time
 import urllib.parse
 import urllib.request
@@ -46,6 +47,39 @@ GENRES = ["jazz", "rock", "pop", "classical", "blues", "reggae", "country", "met
 
 DEFAULT_QUERY = "pop"
 
+# Forgiving play commands (2026-12-20). The ears mishear a spoken "play" / "toque" now and then: "Please some jazz.",
+# "plays some rock", "Talky jazz.", "Talkie, Jess.", "tock music of films", "Dock and bossa nova". A misheard verb at the
+# start counts as "play" only when a music word comes within the next three words, and never before stop / pause etc.
+_MISHEARD_RE = re.compile(r"^(?:please|plays|played|blade|plate|talky|talkie|talki|toki|toke|tock|tok|dock|talk(?!\s+(?:radio|show)\b))"
+                          r"[\s,]+(?:(?:and|e)\s+)?", re.I)
+_PT_MUSIC_RE = re.compile(r"\b(?:m[úu]sicas?|can[çc][õo]es|can[çc][ãa]o|r[áa]dio|mpb|sertanejo|forr[óo]|pagode)\b", re.I)
+_NOT_PLAY_RE = re.compile(r"^(?:stop|pause|turn|switch|lower|raise|change|next|skip|volume|louder|quieter|softer)\b", re.I)
+
+
+def fix_misheard(question):
+    """'Talky jazz.' -> 'play jazz'; 'Please some jazz.' -> 'play some jazz'; anything else comes back unchanged."""
+    s = re.sub(r"^[\s\"'¿¡]+", "", question or "")
+    m = _MISHEARD_RE.match(s)
+    if not m:
+        return question
+    rest = re.sub(r"[.!?]+$", "", s[m.end():]).strip()
+    rest = re.sub(r"^(?:jess|jes|jas|jaz)\b", "jazz", rest, flags=re.I)
+    if not rest or _NOT_PLAY_RE.match(rest):
+        return question
+    if m.group(0).lower().startswith("please") and not re.match(r"(?:me\s+)?some\s+", rest, re.I):
+        return question                   # "please" alone is polite, not a misheard verb: needs "please some X"
+    head = " ".join(re.sub(r"^(?:me\s+)?some\s+", "", rest, flags=re.I).split()[:3])
+    if not (MUSICISH_RE.search(head) or _PT_MUSIC_RE.search(head)):
+        return question
+    return "play " + rest
+
+
+def looks_like_play(question):
+    """True when try_handle would start a station for this text (after fix_misheard); no network."""
+    q = fix_misheard(question or "")
+    return bool(PLAY_RE.search(q) and (MUSICISH_RE.search(q) or OPEN_RE.search(q)))
+
+
 # "play some Brazilian music" -> stations of that country (Radio Browser country names)
 COUNTRIES = {"brazilian": "Brazil", "brazil": "Brazil", "german": "Germany", "germany": "Germany",
              "portuguese": "Portugal", "portugal": "Portugal", "french": "France", "france": "France",
@@ -56,11 +90,67 @@ COUNTRIES = {"brazilian": "Brazil", "brazil": "Brazil", "german": "Germany", "ge
              "dutch": "The Netherlands", "irish": "Ireland", "polish": "Poland", "greek": "Greece", "turkish": "Turkey"}
 
 
+def drop_repeats(text):
+    """Names often say the same thing twice: 'PIANO JAZZ LOUNGE Jazz Piano Lounge' -> 'PIANO JAZZ LOUNGE',
+    'Music For Sleep Sleep Relax' -> 'Music For Sleep Relax'. Drops a word equal to the one before it, then the
+    longest ending of 2+ words that only repeats words said before (any order, any case)."""
+    words = []
+    for w in (text or "").split():
+        if not words or w.lower() != words[-1].lower():
+            words.append(w)
+    low = [w.lower() for w in words]
+    for cut in range(1, len(words) - 1):          # the earliest cut = the longest repeated ending
+        if len(words) - cut >= 2 and all(w in low[:cut] for w in low[cut:]):
+            words = words[:cut]
+            break
+    return " ".join(words)
+
+
+def quiet_caps(text):
+    """'PIANO JAZZ LOUNGE' -> 'Piano Jazz Lounge' (a voice may spell shouted words); short ones (FM, BBC) stay."""
+    if sum(1 for w in text.split() if len(w) >= 4 and w.isupper()) >= 2:
+        text = " ".join(w.capitalize() if len(w) >= 4 and w.isupper() else w for w in text.split())
+    return text
+
+
+# ' - ', ' | ', ' || ', ' – ', ' — ' between the parts of a directory name
+NAME_SEP_RE = re.compile(r"\s+(?:[-\u2013\u2014]|\|+)\s+|\s*\|\|\s*")
+
+
+def name_parts(name):
+    """The parts of a station name worth saying: a code in front ('0R - ...') and a list of tags at the end
+    ('... || Jazz, Piano, Lounge, Smooth, ...', 2+ commas) are left out."""
+    parts = [p.strip() for p in NAME_SEP_RE.split(name or "") if p.strip()]
+    if len(parts) > 1 and len(re.findall(r"[^\W\d_]", parts[0])) < 2:
+        parts = parts[1:]                                              # '0R - PIANO JAZZ LOUNGE' -> 'PIANO ...'
+    kept = [p for p in parts if p.count(",") < 2]
+    return kept or parts[:1]
+
+
 def clean_name(name, limit=40):
-    """Station names are spoken by the English voice: keep Latin letters/digits only, cut long names."""
-    name = re.sub(r"[^A-Za-z0-9 .&'+-]", " ", name or "")
+    """Station names are spoken by the English voice: keep Latin letters/digits only, drop a code in front
+    ('0R - ...'), shouting and repeated words, cut long names."""
+    parts = name_parts(name)
+    name = " - ".join(parts) if parts else ""
+    name = "".join(c for c in unicodedata.normalize("NFKD", name) if not unicodedata.combining(c))  # São -> Sao
+    name = re.sub(r"[^A-Za-z0-9 .&'+-]", " ", name)
     name = re.sub(r"\s+", " ", name).strip(" -.")
-    return name[:limit].rstrip() or "the station"
+    name = quiet_caps(name)
+    if len(name) > limit:
+        name = name[:limit].rsplit(" ", 1)[0]
+    return drop_repeats(name).strip(" -.") or "the station"
+
+
+def describe_request(kind, text, question):
+    """What Becky announces for a genre / country / open request: 'jazz', 'bossa nova', 'Brazilian music', 'music'."""
+    if kind == "tag" and text == DEFAULT_QUERY and not re.search(r"\b%s\b" % DEFAULT_QUERY, question or "", re.I):
+        return "music"                                   # "play some music", "turn on the radio"
+    words = text.split()
+    country = [w for w in words if w in COUNTRIES]
+    if country:
+        rest = [w for w in words if w not in country]
+        return " ".join([country[0].capitalize()] + rest + ["music"])
+    return text
 
 
 def extract_query(question):
@@ -187,15 +277,30 @@ def _latin_name(s):
     return len(re.findall(r"[A-Za-z]", s.get("name") or "")) >= 3
 
 
-def pick_station(stations, music=False, home=None):
+# Seasonal stations (2026-12-20: "play some jazz" picked "0 N - Christmas on Radio", tags christmas,holiday,jazz,...).
+# They go to the end of the list unless the request itself asks for the season.
+SEASONAL_TAGS = {"christmas", "xmas", "weihnachten", "weihnachtsmusik", "natal", "navidad", "noel", "holiday",
+                 "holidays", "halloween", "easter", "ostern"}
+
+
+def _seasonal(s):
+    tags = {t.strip().lower() for t in (s.get("tags") or "").split(",")}
+    return bool(SEASONAL_TAGS & tags) or bool(re.search(r"christmas|xmas|weihnacht|natal\b|halloween",
+                                                         s.get("name") or "", re.I))
+
+
+def pick_station(stations, music=False, home=None, wanted=""):
     """Best working station: checked OK, an audio codec the device side can transcode.
     music=True (genre / country requests): news, talk and sports stations are skipped when music stations exist.
-    Order: a name the English voice can say, then (genre requests, when home is known) nearest, then most clicked."""
+    Order: a name the English voice can say, then not seasonal (unless 'wanted' names the season), then (genre
+    requests, when home is known) nearest, then most clicked."""
     ok = [s for s in stations if s.get("lastcheckok") == 1 and (s.get("url_resolved") or s.get("url"))]
     if music:
         ok = [s for s in ok if not (NOT_MUSIC_TAGS & {t.strip().lower() for t in (s.get("tags") or "").split(",")})] or ok
     ok = [s for s in ok if (s.get("codec") or "").upper() in ("MP3", "AAC", "AAC+", "OGG", "")] or ok
-    ok.sort(key=lambda s: (_latin_name(s), proximity_tier(s, home) if music else 0,
+    season_asked = bool(re.search(r"christmas|xmas|weihnacht|natal|navidad|holiday|halloween|easter|ostern",
+                                  wanted or "", re.I))
+    ok.sort(key=lambda s: (_latin_name(s), season_asked or not _seasonal(s), proximity_tier(s, home) if music else 0,
                            s.get("clickcount") or 0, s.get("votes") or 0), reverse=True)
     return ok[0] if ok else None
 
@@ -246,7 +351,8 @@ class Radio:
                 local = []
             seen = {s.get("stationuuid") or s.get("url_resolved") for s in stations}
             stations = stations + [s for s in local if (s.get("stationuuid") or s.get("url_resolved")) not in seen]
-        return pick_station(stations, music=(kind != "name"), home=home)
+        wanted = text if isinstance(text, str) else " ".join(x for x in text if x)
+        return pick_station(stations, music=(kind != "name"), home=home, wanted=wanted)
 
     @staticmethod
     def attempts(kind, text, open_ended):
@@ -273,7 +379,7 @@ class Radio:
         return tries
 
     def try_handle(self, question):
-        q = question or ""
+        q = fix_misheard(question or "")
         open_ended = bool(OPEN_RE.search(q))
         if PLAY_RE.search(q) and (MUSICISH_RE.search(q) or open_ended):
             kind, text = extract_query(q)
@@ -297,7 +403,10 @@ class Radio:
             self.playing = name
             self.playing_raw = station.get("name") or ""
             self.current_url = station.get("url_resolved") or station.get("url")
-            return "Playing %s." % name, {"type": "radio_play", "name": name,
+            # Becky says what was asked for ("Playing jazz."); the station's name only when a station was asked for
+            # by name (user's choice 2026-12-20: directory names are long, odd and unknown to him anyway)
+            said = name if (kind == "name" and not open_ended) else describe_request(kind, text, q)
+            return "Playing %s." % said, {"type": "radio_play", "name": name,
                                                            "stream": "/radio/stream"}
         return None
 
@@ -309,6 +418,38 @@ FFMPEG_CMD = ["ffmpeg", "-nostdin", "-loglevel", "warning", "-reconnect", "1", "
 
 def audio_filter(gain):
     return "volume=%.2f,alimiter=limit=0.95" % gain
+
+
+class Pacer:
+    """Paces a byte stream for the CoreS3 (2026-12-20, like becky_speech for the speech stream): after a short burst,
+    writes 'piece' bytes at a time at 'pace' x real time. A whole lead-in sent at LAN speed overflowed the device's few
+    Wi-Fi receive buffers; TCP's growing resend delays then stalled the radio for 5-25 s ("the device took 25.5 s to
+    accept the audio"). Live audio arriving at real time is never held back (it is slower than the pace)."""
+
+    def __init__(self, write, bytes_per_sec=32000, pace=3.0, burst_ms=100, piece=1024, clock=None, sleep=None):
+        self.write = write
+        self.rate = bytes_per_sec * pace
+        self.burst = int(bytes_per_sec * burst_ms / 1000)
+        self.piece = piece
+        self.clock = clock or time.time
+        self.sleep = sleep or time.sleep
+        self.t0 = None
+        self.sent = 0
+
+    def __call__(self, data):
+        if self.t0 is None:
+            self.t0 = self.clock()
+        for i in range(0, len(data), self.piece):
+            part = data[i:i + self.piece]
+            if self.sent >= self.burst:
+                due = self.t0 + (self.sent - self.burst) / self.rate
+                wait = due - self.clock()
+                if wait > 0:
+                    self.sleep(wait)
+                elif wait < 0:               # behind schedule (the station was slow): no credit, no catch-up burst
+                    self.t0 += -wait
+            self.write(part)
+            self.sent += len(part)
 
 
 def stream_pcm(url, write, chunk=8192, popen=None, gain=DEFAULT_GAIN, log=None, stall_s=2.0,
