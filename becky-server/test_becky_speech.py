@@ -23,6 +23,10 @@ def fake_synth(text):
 
 
 class SplitTests(unittest.TestCase):
+    def test_abbreviations_not_cut(self):
+        self.assertEqual(S.split_chunks("Dr. Smith lives in St. Louis. The U.S. Army is big."),
+                         ["Dr. Smith lives in St. Louis.", "The U.S. Army is big."])
+
     def test_sentences(self):
         self.assertEqual(S.split_chunks("São 14 horas e 30 minutos. Hoje é quarta-feira!"),
                          ["São 14 horas e 30 minutos.", "Hoje é quarta-feira!"])
@@ -210,6 +214,29 @@ class RouteTests(unittest.TestCase):
         _, headers = self.ask_text(self.serve(becky), "What time is it?")
         self.assertIsNone(headers.get("X-Becky-Speech"))
         self.assertIsNone(headers.get("X-Becky-Action"))
+
+    def test_english_answer_spoken_when_english_voice_on(self):
+        becky = StubBecky({"ok": True, "answer": "It is 2:30 PM. Dr. Smith is here."})
+        becky.speech = S.Speech(synth=fake_synth, log=lambda m: None, lead_ms=0, gap_ms=0,
+                                urls={"en": "http://127.0.0.1:8095"})
+        base = self.serve(becky)
+        _, headers = self.ask_text(base, "What time is it?")
+        self.assertEqual(headers.get("X-Becky-Speech"), "en")
+        with urllib.request.urlopen(base + "/speech/stream", timeout=5) as r:
+            audio = r.read()
+        self.assertEqual(audio, fake_synth("It is 2:30 PM.") + fake_synth("Dr. Smith is here."))
+
+    def test_english_only_voice_leaves_portuguese_to_module(self):
+        becky = StubBecky({"ok": True, "lang": "pt", "answer": "Não sei."})
+        becky.speech = S.Speech(url="", synth=fake_synth, log=lambda m: None, urls={"en": "http://127.0.0.1:8095"})
+        _, headers = self.ask_text(self.serve(becky))
+        self.assertIsNone(headers.get("X-Becky-Speech"))
+
+    def test_english_service_down_falls_back(self):
+        becky = StubBecky({"ok": True, "answer": "It is 2:30 PM."})
+        becky.speech = S.Speech(url="", log=lambda m: None, urls={"en": "http://127.0.0.1:9"})
+        _, headers = self.ask_text(self.serve(becky), "What time is it?")
+        self.assertIsNone(headers.get("X-Becky-Speech"))
 
     def test_voice_off(self):
         becky = StubBecky({"ok": True, "lang": "pt", "answer": "Não sei."})

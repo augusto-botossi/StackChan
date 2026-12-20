@@ -1,0 +1,20 @@
+# Becky's English voice (Kokoro-82M "bf_isabella" via kokoro-onnx, becky_tts.py --engine kokoro) on 127.0.0.1:8095,
+# used by becky-server --tts-url-en. Needs ~/tts/kokoro (tts_setup.sh kokoro) with scipy in its venv.
+# Install on the tower:
+#   sudo cp ~/becky/becky-tts-en.service /etc/systemd/system/becky-tts-en.service
+#   sudo systemctl daemon-reload && sudo systemctl enable --now becky-tts-en
+#   journalctl -u becky-tts-en -n 20 --no-pager
+[Unit]
+Description=Becky English voice (Kokoro bf_isabella)
+After=network-online.target
+
+[Service]
+User=bottos
+WorkingDirectory=/home/bottos/becky
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/bottos/tts/kokoro/venv/bin/python /home/bottos/becky/becky_tts.py --engine kokoro --port 8095
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
