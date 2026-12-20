@@ -43,7 +43,8 @@
 #endif
 
 #ifndef DELL_BRAIN_ASK_TIMEOUT_MS
-#define DELL_BRAIN_ASK_TIMEOUT_MS 10000  // per socket operation; Wikipedia answers can take 3-5 s on the Dell
+#define DELL_BRAIN_ASK_TIMEOUT_MS 8000  // per socket operation (was 10 s); answers take 0.2-2.5 s on the tower. A tower
+                                       // that accepts the connection but never answers costs about 2 x this.
 #endif
 
 static const char* TAG = "dell_brain";
@@ -386,6 +387,8 @@ int g_failures = 0;                         // worker task only: consecutive fai
 
 constexpr const char* kSayUnreachable = "I cannot reach the server.";
 constexpr const char* kSayInternal    = "I cannot reach the server. Using the internal module LLM now.";
+// One failed turn with words from the module: say this, then the module LLM answers the same question (2026-12-20).
+constexpr const char* kSayAnswerMyself = "The server is not answering. I will answer myself.";
 
 // Everything the sensors know right now. Strings point into PlaceLookup's table (valid during the call).
 DellFacts CollectFacts()
@@ -439,8 +442,9 @@ void HandleJob(const Job& job)
     const int64_t t0 = esp_timer_get_time();
     std::string answer;
     DellBrainResult r;
-    // Budget: Wi-Fi wait <= 5 s, then one or two requests (DELL_BRAIN_ASK_TIMEOUT_MS = 10 s per socket operation). The
-    // agent gives up after 25 s (OFFLINE_AGENT_EXT_TIMEOUT_MS).
+    // Budget: Wi-Fi wait <= 5 s, then one request (DELL_BRAIN_ASK_TIMEOUT_MS = 8 s per socket operation, a hung tower
+    // about 16 s); a second request only when the tower answered quickly that its ears are off. The agent gives up
+    // after 25 s (OFFLINE_AGENT_EXT_TIMEOUT_MS).
     if (!EnsureWifi(5000)) {
         r.error = "no Wi-Fi";
     } else {
@@ -467,7 +471,10 @@ void HandleJob(const Job& job)
                 ESP_LOGW(TAG, "the tower's ears are off (http %d) - text only for the next %d min", r.http_status,
                          DELL_BRAIN_EARS_RETRY_MS / 60000);
             }
-            asked = job.question.empty();  // no module text: nothing to fall back on (r keeps the audio error)
+            // No module text: nothing to fall back on (r keeps the audio error). Timeout / connection error (http <= 0):
+            // the tower did not answer at all, so a second request would only wait again (2026-12-19: 20 s + 10 s, the
+            // agent had given up by then and Becky said nothing).
+            asked = job.question.empty() || r.http_status <= 0;
         }
         // 2. The module's transcript, as before (also the fallback when the ears failed or heard nothing).
         if (!asked && !job.question.empty()) {
@@ -491,6 +498,9 @@ void HandleJob(const Job& job)
                  DELL_BRAIN_PROBE_MS > 0 ? " (the Dell is checked again from time to time)" : " until reboot");
         // Announce it, then the agent answers this same question with the on-module LLM.
         GetHAL().deliverBrainResult(job.turn_id, kSayInternal, true);
+    } else if (!job.question.empty()) {
+        // The module heard words: it answers this question itself; the tower is asked again next turn.
+        GetHAL().deliverBrainResult(job.turn_id, kSayAnswerMyself, true);
     } else {
         GetHAL().deliverBrainResult(job.turn_id, kSayUnreachable, false);
     }
