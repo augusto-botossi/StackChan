@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """
-becky_speech.py - Becky's own voice for Portuguese answers (Phase 2, speaking; 2026-12-17).
+becky_speech.py - Becky's own voice (Phase 2, speaking; Portuguese 2026-12-17, English 2026-12-20).
+
+One TTS service per language: Portuguese = Kitsune "emilia" (127.0.0.1:8093), English = Kokoro "bf_isabella"
+(127.0.0.1:8095), both becky_tts.py. start(text, lang) picks the service; the device sees no difference.
 
 The brain server answers a Portuguese question on /ask_text as before (plain text, for the caption) and adds the
 header "X-Becky-Speech: pt". At that moment Speech.start() begins synthesising the answer, sentence by sentence,
@@ -52,7 +55,10 @@ def split_chunks(text, max_chars=160, first_max=60, first_min=15):
     text = re.sub(r"\s+", " ", (text or "").strip())
     if not text:
         return []
-    parts = [p.strip() for p in re.split(r"(?<=[.!?…])\s+", text) if p.strip()]
+    # No cut after a few common abbreviations ("Dr. Smith", "St. Louis", "U.S. Army", "Sr. Silva", "etc."); an
+    # abbreviation that really ends a sentence then stays joined to the next one, which only costs the 150 ms gap.
+    protected = re.sub(r"\b(Mr|Mrs|Ms|Dr|St|Sr|Sra|Jr|Prof|vs|etc|U\.S|U\.K|e\.g|i\.e)\.(?=\s)", lambda m: m.group(0)[:-1] + "\u0000", text)
+    parts = [p.strip().replace("\u0000", ".") for p in re.split(r"(?<=[.!?…])\s+", protected) if p.strip()]
     out = []
     for p in parts:
         while len(p) > max_chars:
@@ -76,8 +82,9 @@ def split_chunks(text, max_chars=160, first_max=60, first_min=15):
 
 
 class SpeechJob:
-    def __init__(self, job_id, text, chunks):
+    def __init__(self, job_id, text, chunks, lang="pt"):
         self.id = job_id
+        self.lang = lang
         self.text = text
         self.chunks = chunks
         self.t0 = time.time()
@@ -91,11 +98,14 @@ class SpeechJob:
 
 
 class Speech:
-    """url: the TTS service (http://127.0.0.1:8093). synth: optional function text -> PCM bytes (tests)."""
+    """url: the Portuguese TTS service (http://127.0.0.1:8093); urls: more languages, e.g. {"en": "http://127.0.0.1:8095"}.
+    An empty url leaves that language out. synth: optional function text -> PCM bytes (tests; used for every language)."""
 
     def __init__(self, url="http://127.0.0.1:8093", synth=None, timeout=20.0, gap_ms=150, lead_ms=60,
-                 max_age_s=60.0, health_ttl_s=10.0, log=None, pace=2.0, burst_ms=100, piece_bytes=1024):
+                 max_age_s=60.0, health_ttl_s=10.0, log=None, pace=2.0, burst_ms=100, piece_bytes=1024, urls=None):
         self.url = (url or "").rstrip("/")
+        self.urls = {k: (v or "").rstrip("/") for k, v in dict({"pt": url}, **(urls or {})).items() if v}
+        self._test_synth = synth
         self.synth = synth or self._http_synth
         self.timeout = timeout           # longest wait for one sentence
         self.gap_ms = gap_ms             # silence between sentences
@@ -115,43 +125,51 @@ class Speech:
         self._lock = threading.Lock()
         self._job = None
         self._next_id = 1
-        self._health = (0.0, False)      # (checked at, ok)
+        self._health = {}                # lang -> (checked at, ok)
 
     # -- the TTS service ------------------------------------------------------------------------------------
-    def _http_synth(self, text):
+    def _http_synth(self, text, lang="pt"):
         body = json.dumps({"text": text}).encode("utf-8")
-        req = urllib.request.Request(self.url + "/synth", data=body, headers={"Content-Type": "application/json"})
+        req = urllib.request.Request(self.urls[lang] + "/synth", data=body, headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=self.timeout) as r:
             return r.read()
 
-    def available(self):
-        """True if the TTS service answered /health recently (cached, so /ask_text is not slowed down)."""
-        checked, ok = self._health
+    def has(self, lang):
+        """True if a TTS service is configured for this language (with a test synth: Portuguese only, unless urls)."""
+        return lang in self.urls
+
+    def available(self, lang="pt"):
+        """True if that language's TTS service answered /health recently (cached, so /ask_text is not slowed down)."""
+        if not self.has(lang):
+            return False
+        checked, ok = self._health.get(lang, (0.0, False))
         if time.time() - checked < self.health_ttl_s:
             return ok
-        if self.synth != self._http_synth:
+        if self._test_synth is not None:
             ok = True                    # a test synth function is always there
         else:
             try:
-                with urllib.request.urlopen(self.url + "/health", timeout=0.5) as r:
+                with urllib.request.urlopen(self.urls[lang] + "/health", timeout=0.5) as r:
                     ok = r.status == 200
             except Exception:
                 ok = False
             if not ok:
-                self.log("TTS service at %s not reachable - Portuguese answers go to the module's voice" % self.url)
-        self._health = (time.time(), ok)
+                self.log("TTS service for %s at %s not reachable - those answers go to the module's voice"
+                         % (lang, self.urls[lang]))
+        self._health[lang] = (time.time(), ok)
         return ok
 
     # -- jobs ----------------------------------------------------------------------------------------------
-    def start(self, text):
-        """Begin making the audio for this answer; cancels the one before. Returns the job, or None if empty."""
+    def start(self, text, lang="pt"):
+        """Begin making the audio for this answer in that language's voice; cancels the one before (whatever its
+        language). Returns the job, or None if empty."""
         chunks = split_chunks(text)
         if not chunks:
             return None
         with self._lock:
             if self._job is not None:
                 self._job.cancel.set()
-            job = SpeechJob(self._next_id, text, chunks)
+            job = SpeechJob(self._next_id, text, chunks, lang)
             self._next_id += 1
             self._job = job
         threading.Thread(target=self._work, args=(job,), daemon=True).start()
@@ -163,7 +181,7 @@ class Speech:
                 if job.cancel.is_set():
                     break
                 t = time.time()
-                pcm = self.synth(chunk)
+                pcm = self._test_synth(chunk) if self._test_synth is not None else self._http_synth(chunk, job.lang)
                 job.synth_ms.append(int((time.time() - t) * 1000))
                 if len(pcm) % 2:
                     pcm = pcm[:-1]
@@ -179,8 +197,8 @@ class Speech:
             job.q.put(None)
         if not job.cancel.is_set() and job.synth_ms:
             total = sum(job.synth_ms)
-            self.log("job %d: %d sentences, %.1f s of audio made in %.1f s (%.1fx real time), first ready after %d ms"
-                     % (job.id, len(job.synth_ms), job.audio_ms / 1000.0, total / 1000.0,
+            self.log("job %d (%s): %d sentences, %.1f s of audio made in %.1f s (%.1fx real time), first ready after %d ms"
+                     % (job.id, job.lang, len(job.synth_ms), job.audio_ms / 1000.0, total / 1000.0,
                         job.audio_ms / max(total, 1), job.first_ready_ms or 0))
 
     def take(self):

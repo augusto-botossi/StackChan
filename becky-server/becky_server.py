@@ -647,7 +647,7 @@ class Becky:
         self.warming = False             # True while the model is still being loaded at start-up
         self.model_lock = threading.Lock()   # one question at a time
         self.log_lock = threading.Lock()
-        self.speech = None               # --tts-url: becky_speech.Speech, Becky's own voice for Portuguese answers
+        self.speech = None               # --tts-url / --tts-url-en: becky_speech.Speech, Becky's own voice
         self.hearing = None              # --asr-url: becky_hearing.Hearing, the tower's ears for POST /ask_audio
         self.home = None                 # "Town, Country" used when the device sends no position (--home-place)
         self.lang_mode = "en"            # "pt" after "Let's speak Portuguese" (kept in memory: a restart is English)
@@ -1294,16 +1294,18 @@ def make_handler(becky):
 
         def _reply_text(self, result, extra=None):
             """The plain-text answer for the firmware; an action (radio) travels in a header: X-Becky-Action: radio_play.
-            Portuguese answers in Becky's own voice (Phase 2): "X-Becky-Speech: pt" tells the device to play
-            GET /speech/stream instead of sending the text to MeloTTS; the audio is being made from now on.
-            Without the header (TTS service down, or --tts-url not set) the module reads the text as before."""
+            Answers in Becky's own voice (Phase 2): "X-Becky-Speech: pt" (or "en", since 2026-12-20) tells the device to
+            play GET /speech/stream instead of sending the text to MeloTTS; the audio is being made from now on.
+            Without the header (that language's TTS service down or not configured: --tts-url / --tts-url-en) the
+            module reads the text as before."""
             extra = dict(extra or {})
             action = result.get("action") or {}
             if action.get("type"):
                 extra["X-Becky-Action"] = action["type"]
-            if (result.get("lang") == "pt" and becky.speech is not None and result.get("answer")
-                    and becky.speech.available() and becky.speech.start(result["answer"]) is not None):
-                extra["X-Becky-Speech"] = "pt"
+            lang = "pt" if result.get("lang") == "pt" else "en"
+            if (becky.speech is not None and becky.speech.has(lang) and result.get("answer")
+                    and becky.speech.available(lang) and becky.speech.start(result["answer"], lang) is not None):
+                extra["X-Becky-Speech"] = lang
             self._send(200, result["answer"], "text/plain; charset=utf-8", extra or None)
 
         def _ask_audio(self):
@@ -1479,6 +1481,9 @@ def main():
                     help="Becky's own voice for Portuguese answers: the TTS service (becky_tts.py), e.g. "
                          "http://127.0.0.1:8093; answers on /ask_text then carry X-Becky-Speech: pt and the audio "
                          "comes from GET /speech/stream; default: off (the module's MeloTTS reads them)")
+    ap.add_argument("--tts-url-en", default="", metavar="URL",
+                    help="Becky's own English voice (becky_tts.py --engine kokoro), e.g. http://127.0.0.1:8095; English "
+                         "answers on /ask_text then carry X-Becky-Speech: en (default off: the module's MeloTTS)")
     ap.add_argument("--asr-url", default="", metavar="URL",
                     help="the tower's ears for POST /ask_audio: the ASR service (becky_asr.py), e.g. "
                          "http://127.0.0.1:8094; default: off (/ask_audio answers 503)")
@@ -1561,13 +1566,15 @@ def main():
             becky.hearing = becky_hearing.Hearing(args.asr_url, clips_dir=args.clips or None)
             print("Ears: %s (%s), clips in %s" % (args.asr_url, "reachable" if becky.hearing.available() else
                                                   "NOT reachable yet", args.clips or "(not kept)"))
-    if args.tts_url:
+    if args.tts_url or args.tts_url_en:
         if becky_speech is None:
-            print("note: becky_speech.py not found next to the server - Portuguese answers use the module's voice")
+            print("note: becky_speech.py not found next to the server - answers use the module's voice")
         else:
-            becky.speech = becky_speech.Speech(args.tts_url)
-            print("Portuguese voice: %s (%s)" % (args.tts_url, "reachable" if becky.speech.available() else
-                                                 "NOT reachable yet - checked again on each Portuguese answer"))
+            becky.speech = becky_speech.Speech(args.tts_url, urls={"en": args.tts_url_en})
+            for lang, name, url in (("pt", "Portuguese", args.tts_url), ("en", "English", args.tts_url_en)):
+                if url:
+                    print("%s voice: %s (%s)" % (name, url, "reachable" if becky.speech.available(lang) else
+                                                 "NOT reachable yet - checked again on each answer"))
     if wiki is not None and args.wiki_fulltext:
         wiki.chooser = becky.choose_article
     httpd = serve(becky, args.host, args.port)
