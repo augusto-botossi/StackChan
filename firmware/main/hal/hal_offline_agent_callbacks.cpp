@@ -135,6 +135,8 @@ void Hal::registerOfflineAgentCallbacks(OfflineAgentModule* agent)
     agent->onMusicStart([]() {
         // LISTENING removes the speaking modifier and keeps the idle motion off; its green LED is replaced below.
         hal_bridge::set_display_status(Lang::Strings::LISTENING);
+        // set_display_status() turns on the slow avatar updates (see onStateChange above): the head would hardly sway.
+        hal_bridge::set_xiaozhi_idle(true);
         GetHAL().setRgbColor(0, 40, 0, 50);  // purple, like the dance app
         GetHAL().refreshRgb();
         LvglLockGuard lock;
