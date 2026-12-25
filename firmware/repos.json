@@ -7,7 +7,8 @@
     {
         "url": "https://github.com/Forairaaaaa/mooncake_log.git",
         "path": "components/mooncake_log",
-        "branch": "v1.5.0"
+        "branch": "v1.5.0",
+        "patch": "patches/mooncake_log.patch"
     },
     {
         "url": "https://github.com/Forairaaaaa/smooth_ui_toolkit.git",
