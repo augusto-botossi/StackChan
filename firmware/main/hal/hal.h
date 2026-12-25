@@ -318,7 +318,12 @@ public:
     bool unbindAccount(std::function<void(std::string_view)> onLog);
 
     /* ----------------------------------- OTA ---------------------------------- */
-    bool updateFirmware(std::function<void(std::string_view)> onLog);
+    // Check the tower for a new version; onConfirm shows the question and returns true to install it.
+    bool updateFirmware(std::function<void(std::string_view)> onLog, std::function<bool(std::string_view)> onConfirm);
+    // First start of a version installed over Wi-Fi: call the guard before init() and the check right after it.
+    // The check keeps the version (Wi-Fi and the tower work) or goes back to the previous one; both restart.
+    void armPendingFirmwareGuard();
+    void checkPendingFirmware();
 
     /* ---------------------------------- Audio --------------------------------- */
     void setSpeakerVolume(uint8_t volume, bool permanent = false);

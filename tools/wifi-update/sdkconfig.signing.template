@@ -1,0 +1,8 @@
+# App signing for Wi-Fi updates. Not active by itself: see README.md, step 2.
+# This only makes the running firmware check the signature of an update. It is not hardware Secure Boot, it burns no
+# eFuses, and flashing by USB keeps working. Never enable CONFIG_SECURE_BOOT or CONFIG_SECURE_FLASH_ENC_ENABLED.
+CONFIG_SECURE_SIGNED_APPS_NO_SECURE_BOOT=y
+CONFIG_SECURE_SIGNED_APPS_RSA_SCHEME=y
+CONFIG_SECURE_SIGNED_ON_UPDATE_NO_SECURE_BOOT=y
+CONFIG_SECURE_BOOT_BUILD_SIGNED_BINARIES=y
+CONFIG_SECURE_BOOT_SIGNING_KEY="@HOME@/.config/stackchan/ota_signing_key.pem"
