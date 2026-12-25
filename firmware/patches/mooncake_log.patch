@@ -1,0 +1,20 @@
+diff --git a/src/fmt/format-inl.h b/src/fmt/format-inl.h
+index a887483..f5f0c4a 100644
+--- a/src/fmt/format-inl.h
++++ b/src/fmt/format-inl.h
+@@ -70,11 +70,12 @@ FMT_FUNC void report_error(format_func func, int error_code,
+     std::fputc('\n', stderr);
+ }
+ 
+-// A wrapper around fwrite that throws on error.
++// StackChan: drop the output on error instead of throwing. With ESP-IDF 6 the
++// USB Serial/JTAG console returns EIO while no USB host is connected, and an
++// uncaught exception from a log line would restart the device in a loop.
+ inline void fwrite_fully(const void* ptr, size_t count, FILE* stream) {
+   size_t written = std::fwrite(ptr, 1, count, stream);
+-  if (written < count)
+-    FMT_THROW(system_error(errno, FMT_STRING("cannot write to file")));
++  if (written < count) std::clearerr(stream);
+ }
+ 
+ #ifndef FMT_STATIC_THOUSANDS_SEPARATOR
