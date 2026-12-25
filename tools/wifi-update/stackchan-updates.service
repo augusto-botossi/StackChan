@@ -1,0 +1,19 @@
+# StackChan Wi-Fi updates (update_server.py) on port 8096. Serves ~/stackchan-updates, read-only.
+# Install on the tower: see README.md, step 4.
+[Unit]
+Description=StackChan Wi-Fi firmware updates
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=bottos
+ExecStart=/usr/bin/python3 /home/bottos/src/StackChan/tools/wifi-update/update_server.py --dir /home/bottos/stackchan-updates
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

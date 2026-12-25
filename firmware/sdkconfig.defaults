@@ -96,6 +96,9 @@ CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 CONFIG_LWIP_TCP_WND_DEFAULT=14400
 CONFIG_LWIP_TCP_OOSEQ_MAX_PBUFS=8
 CONFIG_LWIP_TCP_SACK_OUT=y
+# The receive queue must hold that window: ESP-IDF recommends window / segment size + 2 (14400 / 1440 + 2). With the
+# default of 6, packets can be dropped while a Wi-Fi update is writing to flash.
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=12
 
 # ESP-NOW security responder still uses protocomm security version 1.
 CONFIG_ESP_PROTOCOMM_SUPPORT_SECURITY_VERSION_1=y

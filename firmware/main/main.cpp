@@ -21,11 +21,15 @@ extern "C" void app_main(void)
     mclog::set_time_format(mclog::time_format_unix_milliseconds);
 
     // HAL init
+    GetHAL().armPendingFirmwareGuard();
     GetHAL().init();
 
     // Setup ui hal
     ui_hal::on_delay([](uint32_t ms) { GetHAL().delay(ms); });
     ui_hal::on_get_tick([]() { return GetHAL().millis(); });
+
+    // Before any mode starts, so that it covers the launcher, the offline agent and the cloud agent alike
+    GetHAL().checkPendingFirmware();
 
     const bool skip_mooncake = GetHAL().getXiaozhiConfig().startAiAgentOnBoot && GetHAL().getWarmRebootTarget() < 0;
     // NOTE: deliberately no equivalent "start offline agent on boot"

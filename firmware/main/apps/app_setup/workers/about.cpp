@@ -7,6 +7,7 @@
 // Idea by cxbbb
 #include "workers.h"
 #include <stackchan/stackchan.h>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mooncake_log.h>
@@ -296,6 +297,58 @@ void FwVersionWorker::update()
     }
 }
 
+// Blocks until a button is pressed. No answer within a minute means no.
+static bool confirm_update(std::string_view question)
+{
+    std::atomic<int> answer = -1;  // the buttons run in the LVGL task
+    std::unique_ptr<Container> panel;
+    std::unique_ptr<Label> label;
+    std::unique_ptr<Button> btn_cancel, btn_install;
+    {
+        LvglLockGuard lock;
+        panel = std::make_unique<Container>(lv_screen_active());
+        panel->setBgColor(lv_color_hex(0xEDF4FF));
+        panel->align(LV_ALIGN_CENTER, 0, 0);
+        panel->setBorderWidth(0);
+        panel->setSize(320, 240);
+        panel->setRadius(0);
+        panel->setPaddingAll(0);
+
+        label = std::make_unique<Label>(panel->get());
+        label->setTextFont(&lv_font_montserrat_20);
+        label->setTextColor(lv_color_hex(0x26206A));
+        label->setTextAlign(LV_TEXT_ALIGN_CENTER);
+        label->setWidth(300);
+        label->align(LV_ALIGN_CENTER, 0, -40);
+        label->setText(question);
+
+        auto create_button = [&](const char* text, int x, int value) {
+            auto button = std::make_unique<Button>(panel->get());
+            apply_button_common_style(*button);
+            button->align(LV_ALIGN_CENTER, x, 70);
+            button->setSize(112, 48);
+            button->label().setText(text);
+            button->label().setTextFont(&lv_font_montserrat_20);
+            button->onClick().connect([&answer, value]() { answer = value; });
+            return button;
+        };
+        btn_cancel  = create_button("Cancel", -72, 0);
+        btn_install = create_button("Install", 72, 1);
+    }
+
+    const uint32_t started_at = GetHAL().millis();
+    while (answer < 0 && uint32_t(GetHAL().millis() - started_at) < 60000) {
+        GetHAL().delay(50);
+    }
+
+    LvglLockGuard lock;
+    btn_cancel.reset();
+    btn_install.reset();
+    label.reset();
+    panel.reset();
+    return answer == 1;
+}
+
 SystemUpdateWorker::SystemUpdateWorker()
 {
     auto loading_page = std::make_unique<view::LoadingPage>(0xF6F6F6, 0x26206A);
@@ -308,10 +361,12 @@ SystemUpdateWorker::SystemUpdateWorker()
     });
 
     // Update Firmware
-    bool result = GetHAL().updateFirmware([&](std::string_view msg) {
-        LvglLockGuard lock;
-        loading_page->setMessage(msg);
-    });
+    GetHAL().updateFirmware(
+        [&](std::string_view msg) {
+            LvglLockGuard lock;
+            loading_page->setMessage(msg);
+        },
+        confirm_update);
 
     // Hold the result for a while
     GetHAL().delay(3000);
