@@ -26,6 +26,7 @@ There is NO login. Use --host 0.0.0.0 only on your home network and do not
 forward the port on the router.
 """
 import argparse
+import http.client
 import json
 import os
 import re
@@ -62,6 +63,11 @@ try:
     import becky_hearing
 except ImportError:      # the tower's ears (POST /ask_audio) are off without becky_hearing.py
     becky_hearing = None
+
+try:
+    import becky_think
+except ImportError:      # thinking on hard questions (--think-hard) is off without becky_think.py
+    becky_think = None
 
 # ----------------------------------------------------------------------------
 # Settings
@@ -671,6 +677,10 @@ class Becky:
         self.speech = None               # --tts-url / --tts-url-en: becky_speech.Speech, Becky's own voice
         self.hearing = None              # --asr-url: becky_hearing.Hearing, the tower's ears for POST /ask_audio
         self.home = None                 # "Town, Country" used when the device sends no position (--home-place)
+        self.thinking_job = None         # the speech job of the last hard question
+        self.think_next_until = 0.0      # after "What is the question?": what comes next is thought about
+        self.think_this = False
+        self.think_hard = 0              # --think-hard: 0 = never think, -1 = no limit, N = at most N thinking tokens
         self.lang_mode = "en"            # "pt" after "Let's speak Portuguese" (kept in memory: a restart is English)
 
     # -- Model server: Ollama /api/chat or an OpenAI-compatible /v1/chat/completions ---------------------
@@ -716,6 +726,211 @@ class Becky:
             {"role": "user", "content": user_message},
         ]
         return self._post_chat(messages, self.temperature, num_predict or self.num_predict, timeout or self.timeout)
+
+    # -- hard questions: thinking (2026-12-28) -----------------------------------------------------------
+    # Thinking has no time limit (the user's choice, 2026-12-28): she thinks until she is done; a touch stops her, as with the radio.
+    # What still ends it: THINK_MAX_TOKENS (it must fit PolyStrata's 16,384-token context together with the question;
+    # PolyStrata keeps a quarter of it for the answer, so about 10,700 tokens of thinking), its guard against endless
+    # repetition, and a model that sends nothing at all for THINK_SILENCE seconds (then it has failed, not thought).
+    THINK_MAX_TOKENS = 14336
+    THINK_SILENCE = 60
+    THINK_NEXT = 60                      # seconds in which the question may follow "What is the question?"
+    think_timeout = 0                    # --think-timeout: seconds, 0 = no limit
+    think_repeat_check = True            # --think-repeat-check: stop when she only writes the same thing over and over
+
+    def hard_reason(self, question):
+        """Why this question needs thinking (becky_think.looks_hard), or None."""
+        if not self.think_hard or becky_think is None or self.backend != "openai" or self.warming:
+            return None
+        return becky_think.looks_hard(question) or ("asked" if self.think_this else None)
+
+    def call_thinking(self, question, lang, cancelled=None):
+        """One request with thinking on, read as a stream. A touch, a new question or --think-timeout closes the
+        connection at once, even while the model is silent; PolyStrata then stops working on it.
+        -> (answer text, thoughts, finish reason)"""
+        url = urllib.parse.urlsplit(self.ollama_url if self.ollama_url.endswith("/v1") else self.ollama_url + "/v1")
+        body = {"model": self.model, "stream": True, "temperature": 0.1,
+                # (512 tokens or a quarter of max_tokens are kept for the answer: with a limit, ask for that much more)
+                "max_tokens": min(self.THINK_MAX_TOKENS, max(self.think_hard + 600, self.think_hard * 4 // 3 + 8))
+                if self.think_hard > 0 else self.THINK_MAX_TOKENS,
+                "chat_template_kwargs": {"enable_thinking": True},
+                "messages": [{"role": "system", "content": self.think_system(question, lang)},
+                             {"role": "user", "content": question}]}
+        if self.think_hard > 0:
+            body["reasoning_budget_tokens"] = self.think_hard
+        text, thought, why, stopped, done = "", "", None, [None], threading.Event()
+        checked = 0
+        conn = http.client.HTTPConnection(url.hostname, url.port or 80, timeout=self.THINK_SILENCE)
+        conn.connect()
+        sock, t_end = conn.sock, time.time() + self.think_timeout
+
+        def watch():
+            while not done.wait(0.1):
+                if cancelled is not None and cancelled():
+                    stopped[0] = "cancelled"
+                elif self.think_timeout and time.time() > t_end:
+                    stopped[0] = "timeout"
+                if stopped[0]:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    return
+        threading.Thread(target=watch, daemon=True).start()
+        resp = None
+        try:
+            conn.request("POST", url.path + "/chat/completions", json.dumps(body).encode("utf-8"),
+                         {"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            if resp.status != 200:
+                raise RuntimeError("the model server answered HTTP %d" % resp.status)
+            for line in resp:
+                line = line.strip()
+                if not line.startswith(b"data:") or line == b"data: [DONE]":
+                    continue
+                data = json.loads(line[5:].decode("utf-8"))
+                if data.get("error"):
+                    raise RuntimeError("the model server: %s" % str(data["error"])[:200])
+                choice = (data.get("choices") or [{}])[0]
+                delta = choice.get("delta") or {}
+                thought += delta.get("reasoning_content") or ""
+                text += delta.get("content") or ""
+                why = choice.get("finish_reason") or why
+                if self.think_repeat_check and not text and len(thought) - checked >= 60:
+                    checked = len(thought)
+                    useful = becky_think.stuck_at(thought)
+                    if useful is not None:         # closing the connection below stops the model
+                        thought, stopped[0] = thought[:useful], "repeating"
+                        break
+        except Exception:
+            if not stopped[0]:
+                raise
+        finally:
+            done.set()
+            if resp is not None:
+                resp.close()
+            conn.close()
+        if stopped[0]:
+            return "", thought, stopped[0]
+        if why is None:                  # the stream broke off: a crash, not an answer
+            raise RuntimeError("the model server stopped in the middle of the answer")
+        return text, thought, why
+
+    def answer_from_notes(self, question, lang, thought):
+        """She was stuck repeating herself: the answer from what she had worked out until then, without thinking."""
+        system = self.think_system(question, lang)
+        msgs = [{"role": "system", "content": system},
+                {"role": "user", "content": becky_think.FROM_NOTES % (question, thought[-6000:])}]
+        resp = self._post_chat(msgs, 0.1, 120, self.timeout)
+        return (resp.get("message") or {}).get("content", "")
+
+    def think_system(self, question, lang):
+        now = self.tasks.now() if self.tasks is not None else None
+        when = now.strftime("%A, %d %B %Y, %H:%M") if now is not None else time.strftime("%A, %d %B %Y, %H:%M")
+        about = "\n\n" + becky_think.ABOUT if becky_think.about_stackchan(question) else ""
+        return becky_think.SYSTEM[lang] % when + about
+
+    def no_question(self, base, question, lang, t0):
+        """"Think carefully." alone -> "What is the question?"; None for everything else."""
+        if not self.think_hard or becky_think is None or not becky_think.only_asked_to_think(question):
+            return None
+        if becky_think.asked_in_portuguese(question):      # two words are too few for detect_lang
+            lang = "pt"
+            base = dict(base, lang="pt")
+        result = dict(base, model=None, skill="think", route="think:no_question", answer=becky_think.NO_QUESTION[lang],
+                      ms={"total": int((time.time() - t0) * 1000)})
+        self.think_next_until = time.time() + self.THINK_NEXT
+        self.write_log(result)
+        return result
+
+    def about_answer(self, base, question, lang, t0):
+        """A question about StackChan, the robot itself: Wikipedia has no article, so from becky_think.ABOUT; else None."""
+        if becky_think is None or not becky_think.about_stackchan(question) or self.warming:
+            return None
+        result = dict(base, model=self.model, skill="about", facts=becky_think.ABOUT)
+        try:
+            system = becky_think.ABOUT_SYSTEM % (" in Brazilian Portuguese" if lang == "pt" else "")
+            with self.model_lock:
+                t1 = time.time()
+                resp = self._post_chat([{"role": "system", "content": system}, {"role": "user", "content": question}],
+                                       self.temperature, self.num_predict, self.timeout)
+                model_ms = int((time.time() - t1) * 1000)
+            raw = (resp.get("message") or {}).get("content", "")
+            answer, actions = guard_answer(question, becky_think.ABOUT, raw, open_=True, lang=lang)
+            if lang == "pt" and answer == REFUSAL:
+                answer = becky_pt.REFUSAL_PT
+            result.update({"answer": answer, "raw": raw, "guard": actions,
+                           "ms": {"model": model_ms, "total": int((time.time() - t0) * 1000)}})
+        except Exception as exc:  # noqa - network error, bad JSON ...
+            result.update({"ok": False, "answer": becky_pt.FALLBACK_ERROR_PT if lang == "pt" else FALLBACK_ERROR,
+                           "error": "%s: %s" % (type(exc).__name__, exc),
+                           "ms": {"total": int((time.time() - t0) * 1000)}})
+        self.write_log(result)
+        return result
+
+    def think_answer(self, base, question, lang, t0, reason, cancelled=None):
+        """Works a hard question out; returns the finished result (also written to the log)."""
+        result = dict(base, model=self.model, skill="think", route="think:" + reason)
+        try:
+            with self.model_lock:
+                t1 = time.time()
+                raw, thought, why = self.call_thinking(question, lang, cancelled)
+                repeating = why == "repeating"
+                if repeating:
+                    raw, why = self.answer_from_notes(question, lang, thought), "stop"
+                model_ms = int((time.time() - t1) * 1000)
+            if why in ("cancelled", "timeout") or not raw.strip():
+                result.update({"ok": why == "cancelled", "answer": becky_think.FAILED[lang], "guard": [why]})
+            else:
+                answer, actions = guard_answer(question, "", raw, open_=True, lang=lang)
+                if lang == "pt":
+                    answer = becky_pt.REFUSAL_PT if answer == REFUSAL else becky_pt.fix_numbers(answer)
+                result.update({"answer": answer, "raw": raw, "guard": actions})
+            if repeating:
+                result["guard"] = ["repeating"] + result["guard"]
+            result["ms"] = {"model": model_ms, "total": int((time.time() - t0) * 1000)}
+            result["thought"] = thought         # kept in the log only, never spoken
+        except Exception as exc:  # noqa - network error, bad JSON ...
+            # the tower failed: she says so, briefly; the question is not handed to the robot's own small model
+            result.update({"ok": False, "answer": becky_pt.FALLBACK_ERROR_PT if lang == "pt" else FALLBACK_ERROR, "error": "%s: %s" % (type(exc).__name__, exc),
+                           "ms": {"total": int((time.time() - t0) * 1000)}})
+        print("[think] %s: %r -> %r (%s ms, %s)" % (reason, question, result["answer"], result["ms"]["total"],
+                                                   result.get("guard")), file=sys.stderr)
+        self.write_log(result)
+        return result
+
+    def hard_answer(self, base, question, lang, t0, reason, defer):
+        """defer (the device's /ask_text and /ask_audio): she says "Let me think about that." at once and the answer
+        follows in the same /speech/stream, so the device's own time limits do not apply. Without a voice for this
+        language on the tower that cannot work: None, and the question takes the quick path. Otherwise (POST /ask):
+        wait for the answer."""
+        if not defer:
+            return self.think_answer(base, question, lang, t0, reason)
+        if self.speech is None or not self.speech.has(lang) or not self.speech.available(lang):
+            return None
+        job = self.speech.start_open(becky_think.LEAD[lang], lang)
+        self.thinking_job = job
+
+        def cancelled():                 # a touch or a new question; or the device never came to listen
+            if not job.streamed and time.time() - job.t0 > 20:
+                job.cancel.set()
+            return job.cancel.is_set()
+
+        def work():
+            res = None
+            try:
+                res = self.think_answer(base, question, lang, t0, reason, cancelled)
+            finally:
+                self.speech.finish(job, res["answer"] if res else becky_think.FAILED[lang])
+        threading.Thread(target=work, daemon=True).start()
+        return dict(base, model=self.model, skill="think", route="think:" + reason, answer=becky_think.LEAD[lang],
+                    speech_started=lang, ms={"total": int((time.time() - t0) * 1000)})
+
+    def stop_thinking(self):
+        """The robot asks something new: an answer still being worked out for it is dropped."""
+        job, self.thinking_job = self.thinking_job, None
+        if job is not None:
+            job.cancel.set()
 
     def propose_article(self, question):
         """Wikipedia fallback: up to two likely English Wikipedia article titles for the question ([] = none)."""
@@ -774,9 +989,16 @@ class Becky:
     def ask(self, payload):
         t0 = time.time()
         question = clean_asr(str(payload.get("question", "")))
+        if becky_think is not None:
+            question = clean_asr(becky_think.fix_name(question))     # the robot's own name, as the ears wrote it
         facts = with_home(payload.get("facts") or {}, self.home)
         if not question:
             return {"ok": False, "answer": "I did not hear a question.", "error": "empty question"}
+
+        # "Think carefully." - "What is the question?" - this is the question: think, however easy it looks
+        self.think_this = (time.time() < self.think_next_until and becky_think is not None
+                           and becky_think.is_the_question(question))
+        self.think_next_until = 0.0
 
         # "Let's speak Portuguese" / "Let's speak English" (Phase 2, 2026-12-17): Becky's answer language
         switch = becky_pt.language_switch(question) if becky_pt is not None else None
@@ -792,7 +1014,7 @@ class Becky:
         # Portuguese (detected from the words, or sent by the device as "lang"): its own path (Phase 1, 2026-12-16)
         lang = payload.get("lang") or (becky_pt.detect_lang(question) if becky_pt is not None else "en")
         if lang == "pt" and becky_pt is not None:
-            return self.ask_pt(question, facts, t0)
+            return self.ask_pt(question, facts, t0, defer=bool(payload.get("defer")))
 
         # Portuguese mode with an English question (the module's Whisper hears English only): translate, then ask_pt.
         # If the translation fails a check, the question is answered in English as usual (reason in the stderr log).
@@ -800,7 +1022,7 @@ class Becky:
             pt_q, ms, why = self.translate_question(question)
             if pt_q:
                 print("[lang] %r -> %r (%d ms)" % (question, pt_q, ms), file=sys.stderr)
-                return self.ask_pt(pt_q, facts, t0, asked_en=question, translate_ms=ms)
+                return self.ask_pt(pt_q, facts, t0, asked_en=question, translate_ms=ms, defer=bool(payload.get("defer")))
             print("[lang] not translated %r: %s" % (question, why), file=sys.stderr)
 
         # radio commands (play / stop / volume) are answered by code; the result carries an "action"
@@ -820,6 +1042,18 @@ class Becky:
                 self.write_log(result)
                 return result
 
+        base = {"ok": True, "question": question, "facts": "", "raw": "", "guard": []}
+        result = self.no_question(base, question, "en", t0)
+        if result is not None:
+            return result
+        # hard questions (several steps) are worked out with thinking; before the tasks, which would take "My
+        # appointment is 3 weeks from today, what date is that?" for a calendar question
+        reason = self.hard_reason(question)
+        if reason:
+            result = self.hard_answer(base, question, "en", t0, reason, bool(payload.get("defer")))
+            if result is not None:
+                return result
+
         # tasks (time, date, calendar, news) are answered by code, without the model
         if self.tasks is not None:
             try:
@@ -834,6 +1068,10 @@ class Becky:
                           "ms": {"total": int((time.time() - t0) * 1000)}}
                 self.write_log(result)
                 return result
+
+        result = self.about_answer(base, question, "en", t0)      # StackChan, the robot itself
+        if result is not None:
+            return result
 
         # arithmetic is done by code
         if self.open_knowledge:
@@ -1010,7 +1248,7 @@ class Becky:
         raw = (resp.get("message") or {}).get("content", "")
         return becky_pt.parse_question_translation(raw, question, why), ms, why
 
-    def ask_pt(self, question, facts, t0, asked_en=None, translate_ms=None):
+    def ask_pt(self, question, facts, t0, asked_en=None, translate_ms=None, defer=False):
         """A Portuguese question. Order: office holders / populations (code, English infobox first, then the
         Portuguese one) -> open questions (model alone) -> Wikipedia (Portuguese, then English for names) -> sensor
         facts -> the model alone for other knowledge questions. The answer is asked for in Portuguese (ANSWER_SUFFIX);
@@ -1047,6 +1285,14 @@ class Becky:
                     r["action"] = action
                 print("[pt radio] %r -> %r -> %r" % (question, command, text), file=sys.stderr)
                 return finish(r)
+        result = self.no_question(base, question, "pt", t0)
+        if result is not None:
+            return result
+        reason = self.hard_reason(question)      # several steps: worked out with thinking (see ask)
+        if reason:
+            result = self.hard_answer(base, question, "pt", t0, reason, defer)
+            if result is not None:
+                return result
         route = P.task_route(question) if self.tasks is not None else None
         if route:
             skill, offset = route
@@ -1068,6 +1314,10 @@ class Becky:
                 print("[tasks] error: %s: %s" % (type(exc).__name__, exc), file=sys.stderr)
                 text = "Desculpe, não consegui fazer isso."
             return finish(dict(base, skill=skill, answer=text))
+
+        result = self.about_answer(base, question, "pt", t0)      # StackChan, the robot itself
+        if result is not None:
+            return result
 
         oq = P.office_question(question)
         if oq:
@@ -1313,6 +1563,8 @@ def make_handler(becky):
             try:
                 self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, becky_speech.SEND_BUFFER)
+                # a robot that vanished (power, Wi-Fi) ends the stream, and with it any thinking, after 45 s
+                self.connection.setsockopt(socket.IPPROTO_TCP, getattr(socket, "TCP_USER_TIMEOUT", 18), 45000)
             except OSError:
                 pass
             speech.stream(job, self.wfile.write)
@@ -1329,7 +1581,10 @@ def make_handler(becky):
             if action.get("type"):
                 extra["X-Becky-Action"] = action["type"]
             lang = "pt" if result.get("lang") == "pt" else "en"
-            if (becky.speech is not None and becky.speech.has(lang) and result.get("answer")
+            if result.get("speech_started"):             # a hard question: the audio is already running (hard_answer)
+                extra["X-Becky-Speech"] = result["speech_started"]
+                extra["X-Becky-Thinking"] = "1"          # for a thinking face: the answer follows in the same stream
+            elif (becky.speech is not None and becky.speech.has(lang) and result.get("answer")
                     and becky.speech.available(lang) and becky.speech.start(result["answer"], lang) is not None):
                 extra["X-Becky-Speech"] = lang
             self._send(200, result["answer"], "text/plain; charset=utf-8", extra or None)
@@ -1401,7 +1656,11 @@ def make_handler(becky):
                            {"X-Becky-Heard": "", "X-Becky-Heard-Lang": lang or ""})
                 return
             # Portuguese heard -> the Portuguese path directly; English -> as before (Portuguese mode still translates)
-            result = becky.ask({"question": text, "facts": facts, "lang": "pt" if lang == "pt" else None})
+            payload = {"question": text, "facts": facts, "lang": "pt" if lang == "pt" else None}
+            if getattr(becky, "think_hard", 0):
+                becky.stop_thinking()
+                payload["defer"] = True      # a hard question: "Let me think ..." first, the answer in the same stream
+            result = becky.ask(payload)
             meta["answer"] = result.get("answer")
             meta["ms_total"] = int((time.time() - t0) * 1000)
             hearing.save_clip(pcm, meta, rate)
@@ -1422,6 +1681,10 @@ def make_handler(becky):
             except Exception:
                 self._send(400, json.dumps({"error": "body must be JSON"}))
                 return
+            if isinstance(payload, dict):
+                if path == "/ask_text" and getattr(becky, "think_hard", 0):
+                    becky.stop_thinking()
+                payload["defer"] = path == "/ask_text"   # the device hears "let me think" first; /ask waits for the answer
             result = becky.ask(payload)
             if path == "/ask_text":
                 self._reply_text(result)
@@ -1459,6 +1722,15 @@ def main():
     ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--think", choices=("auto", "on", "off"), default="auto",
                     help="thinking mode: auto = off for Qwen3.5/3.6 models (they think by default), unset for the others")
+    ap.add_argument("--think-hard", default="off", metavar="on|off|TOKENS",
+                    help="let the model think on hard questions (becky_think.py) after saying \"Let me think about that\": "
+                         "on = as long as it needs, a number (e.g. 512) = at most that many thinking tokens; needs "
+                         "--backend openai and PolyStrata; default off")
+    ap.add_argument("--think-repeat-check", choices=("on", "off"), default="on",
+                    help="stop thinking when the same thing is written over and over, and answer from the notes so far "
+                         "(no time limit; default on)")
+    ap.add_argument("--think-timeout", type=int, default=0, metavar="SECONDS",
+                    help="give up on a hard question after this long; default 0 = never (a touch on the robot stops her)")
     ap.add_argument("--backend", choices=("ollama", "openai"), default="ollama",
                     help="model server API: ollama (/api/chat) or openai (/v1/chat/completions, e.g. llama-server)")
     ap.add_argument("--ollama", default=DEFAULT_OLLAMA)
@@ -1533,6 +1805,9 @@ def main():
     ap.add_argument("--log", default="becky_server_log.jsonl")
     ap.add_argument("--no-warmup", action="store_true")
     args = ap.parse_args()
+    if args.think_hard not in ("on", "off") and not args.think_hard.isdigit():
+        ap.error("--think-hard must be on, off or a number of tokens")
+    args.think_hard = {"on": -1, "off": 0}.get(args.think_hard) if args.think_hard in ("on", "off") else int(args.think_hard)
 
     if args.think == "on":
         think = True
@@ -1585,6 +1860,17 @@ def main():
                   open_knowledge=not args.no_open, backend=args.backend, wiki_pt=wiki_pt,
                   radio=(becky_radio.Radio(gain=args.radio_gain, **radio_location_args(args))
                          if (becky_radio is not None and not args.no_radio) else None))
+    if args.think_hard:
+        if becky_think is None:
+            print("note: becky_think.py not found next to the server - no thinking on hard questions")
+        elif args.backend != "openai":
+            print("note: --think-hard needs --backend openai - no thinking on hard questions")
+        else:
+            becky.think_hard = args.think_hard
+            becky.think_timeout = max(0, args.think_timeout)
+            becky.think_repeat_check = args.think_repeat_check == "on"
+            print("Hard questions: thinking on, %s" % ("no limit" if args.think_hard < 0 else
+                                                      "at most %d tokens" % args.think_hard))
     if args.openai_nothink:
         becky.openai_nothink = json.loads(args.openai_nothink)
     if wiki is not None and args.wiki_propose:
@@ -1608,7 +1894,10 @@ def main():
         if becky_speech is None:
             print("note: becky_speech.py not found next to the server - answers use the module's voice")
         else:
-            becky.speech = becky_speech.Speech(args.tts_url, urls={"en": args.tts_url_en})
+            becky.speech = becky_speech.Speech(args.tts_url, urls={"en": args.tts_url_en},
+                                               filler=becky_think.soft_tone() if becky_think is not None else None)
+            if becky.think_hard:         # make "Let me think about that." now, so that she says it without delay
+                becky.speech.prepare([(becky_think.LEAD[lang], lang) for lang in ("pt", "en")])
             for lang, name, url in (("pt", "Portuguese", args.tts_url), ("en", "English", args.tts_url_en)):
                 if url:
                     print("%s voice: %s (%s)" % (name, url, "reachable" if becky.speech.available(lang) else

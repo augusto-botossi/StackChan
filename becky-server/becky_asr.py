@@ -106,6 +106,51 @@ def foreign_script(text):
         return any(ch.isalpha() and not unicodedata.name(ch, "").startswith("LATIN") for ch in text or "")
 
 
+class TinyEar:
+    """tinyasr (github.com/dkaraush/tinyasr, GPL-3.0; about 40 MB of models) through libtinyear.so (source:
+    ~/src/tinyasr-test/ear). Same interface as Ear; English and Portuguese only. If the detected language gives no
+    words the other one is tried; if that is empty too, last_resort (an Ear) listens."""
+
+    def __init__(self, folder, threads=4, last_resort=None):
+        import ctypes as C
+        t = time.time()
+        folder = os.path.expanduser(folder)
+        self.lib = C.CDLL(os.path.join(folder, "libtinyear.so"))
+        self.lib.tinyear_load.argtypes, self.lib.tinyear_load.restype = [C.c_char_p, C.c_size_t], C.c_void_p
+        self.lib.tinyear_hear.argtypes = [C.c_void_p, C.c_void_p, C.c_size_t, C.c_char_p]
+        self.lib.tinyear_hear.restype = C.c_void_p
+        self.lib.tinyear_free_text.argtypes, self.lib.tinyear_free_text.restype = [C.c_void_p], None
+        self.string_at = C.string_at
+        self.h = self.lib.tinyear_load(folder.encode(), threads)
+        if not self.h:
+            raise RuntimeError("tinyasr: cannot load the models in " + folder)
+        self.model = "tinyasr"
+        self.last_resort = last_resort
+        self.lock = threading.Lock()
+        print("tinyasr loaded in %.1f s, %d threads" % (time.time() - t, threads), flush=True)
+
+    def transcribe(self, pcm, lang=None, rate=RATE):
+        import numpy as np
+        if len(pcm) % 2:
+            pcm = pcm[:-1]
+        audio = np.ascontiguousarray(to_16k(pcm, rate), dtype=np.float32)
+        with self.lock:
+            t = time.time()
+            r = self.lib.tinyear_hear(self.h, audio.ctypes.data, audio.size, (lang or "").encode())
+            if not r:
+                raise RuntimeError("tinyasr failed")
+            got, prob, text = self.string_at(r).decode("utf-8").split("\t", 2)
+            self.lib.tinyear_free_text(r)
+            ms = int((time.time() - t) * 1000)
+        if not text.strip() and self.last_resort is not None:
+            w = self.last_resort.transcribe(pcm, lang, rate)
+            w["ms"] += ms
+            w["model"] = "%s>%s" % (self.model, self.last_resort.model)
+            return w
+        return {"text": text.strip(), "lang": got, "lang_prob": float(prob), "ms": ms,
+                "audio_ms": len(pcm) * 1000 // (rate * 2), "model": self.model, "no_speech": None}
+
+
 class ParakeetEar:
     """NVIDIA Parakeet-TDT-0.6B-v3 through onnx-asr on the CPU. Same interface as Ear. fallback: an Ear (Whisper,
     English/Portuguese only) for clips Parakeet writes in another script."""
@@ -137,10 +182,10 @@ class ParakeetEar:
         text = (getattr(res, "text", res) or "").strip()
         if self.fallback is not None and foreign_script(text):
             r = self.fallback.transcribe(pcm, lang, rate)
-            print("[asr] Parakeet wrote %r (another script) - Whisper %s heard %r (%s, %d ms)"
+            print("[asr] Parakeet wrote %r (another script) - %s heard %r (%s, %d ms)"
                   % (text, self.fallback.model, r["text"], r["lang"], r["ms"]), flush=True)
             r["ms"] += ms
-            r["model"] = "%s>%s" % (self.model, self.fallback.model)
+            r["model"] = "%s>%s" % (self.model, r["model"])
             r["first_try"] = text
             return r
         return {"text": text, "lang": lang, "lang_prob": None, "ms": ms,
@@ -217,6 +262,9 @@ def main():
     ap.add_argument("--fallback-model", default="small",
                     help="with --engine parakeet: faster-whisper model for clips Parakeet writes in another script "
                          "(default small; '' = no fallback)")
+    ap.add_argument("--tinyasr", default="", metavar="DIR",
+                    help="with --engine parakeet: tinyasr folder; it listens to those clips first, --fallback-model only "
+                         "if it hears nothing ('' = off)")
     ap.add_argument("--model", default="large-v3-turbo",
                     help="faster-whisper model name or folder (large-v3-turbo, small, medium, ...)")
     ap.add_argument("--threads", type=int, default=min(8, os.cpu_count() or 4))
@@ -228,6 +276,8 @@ def main():
 
     if args.engine == "parakeet":
         fallback = Ear(args.fallback_model, args.threads, args.beam, args.compute) if args.fallback_model else None
+        if args.tinyasr:
+            fallback = TinyEar(args.tinyasr, args.threads, fallback)
         ear = ParakeetEar(args.quant or None, args.threads, fallback)
     else:
         ear = Ear(args.model, args.threads, args.beam, args.compute)

@@ -1,13 +1,20 @@
 # Becky server (Dell brain)
 
-Scripts that run on the Dell OptiPlex (Ubuntu, Ollama) and on the work laptop. The StackChan firmware talks to `becky_server.py` on port 8090.
+Scripts that run on the Dell OptiPlex (Ubuntu) and on the work laptop. The StackChan firmware talks to `becky_server.py` on port 8090.
 
 - `becky_server.py` - HTTP server (`/ask`, `/ask_text`, `/health`); grounded prompt, guard against invented facts
 - `becky_tasks.py` - answers from code: calendar, next meeting, date, time, news, status
 - `fetch_news.py` - writes `~/becky/news.txt` (BBC headlines); run hourly by cron on the Dell
 - `update_calendar.ps1`, `push_calendar.ps1` - work laptop: Outlook (COM) -> `calendar.txt` -> scp to the Dell
 - `becky-server.service`, `install_becky_service.sh` - systemd service
-- `test_becky_server.py`, `test_becky_tasks.py` - offline tests
+- `becky_think.py` - thinking on hard questions only: the rule, "Let me think about that", the check for endless repetition, facts about StackChan
+- `becky_asr.py`, `becky-asr.service` - hearing: Parakeet, with tinyasr as the first backup (`--tinyasr FOLDER`; its files are not in this repository)
+- `becky_tts.py`, `becky-tts.service`, `becky-tts.service.d/canora.conf`, `canora_setup.sh` - Portuguese voice: Canora "beatriz"; without `canora.conf` it is Kitsune "emilia". `canora_setup.sh` is written for a `becky_tts.py` that does not have Canora yet
+- `becky-llm.service` - the model server: PolyStrata with Gemma 4 26B
+- `install-2026-12-28/` - the scripts that installed PolyStrata, thinking and Canora on the tower, with the ways back. A record: they expect the tower's own folders and checksums. `check.sh` works at any time
+- `test_becky_*.py` - offline tests: `python3 -m unittest test_becky_server` (and so on)
 - `prompt_v2.txt`, `prompt_v3.txt`, `gguf_inspect.py` - prompt variants and a model inspection helper
 
 Deploy: copy the changed `.py` files to `~/becky/` on the Dell, then `sudo systemctl restart becky-server` and wait about a minute for the model to load.
+
+Thinking needs these options on the `ExecStart` line of `becky-server.service`: `--backend openai --ollama http://127.0.0.1:8082 --think off --think-hard on`. There is no time limit; `--think-hard 512` limits the thinking tokens, `--think-timeout SECONDS` sets a time, and `--think-repeat-check off` turns the repetition check off. Your own place goes into `--home-place Town,Country`. After changing the Portuguese voice, restart `becky-tts` first and then `becky-server`, which makes "Deixa eu pensar." when it starts.

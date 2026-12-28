@@ -17,6 +17,7 @@ max_age_s. Standard library only (the server's Python does not need torch); the 
 import json
 import queue
 import re
+import struct
 import sys
 import threading
 import time
@@ -95,6 +96,9 @@ class SpeechJob:
         self.audio_ms = 0
         self.first_ready_ms = None       # from start() to the first chunk being ready
         self.error = None
+        self.lead = list(chunks)         # start_open(): the sentences said before the wait
+        self.open = False                # start_open(): more text follows later (finish)
+        self.more = queue.Queue()        # the later text, or None
 
 
 class Speech:
@@ -102,7 +106,8 @@ class Speech:
     An empty url leaves that language out. synth: optional function text -> PCM bytes (tests; used for every language)."""
 
     def __init__(self, url="http://127.0.0.1:8093", synth=None, timeout=20.0, gap_ms=150, lead_ms=60,
-                 max_age_s=60.0, health_ttl_s=10.0, log=None, pace=2.0, burst_ms=100, piece_bytes=1024, urls=None):
+                 max_age_s=60.0, health_ttl_s=10.0, log=None, pace=2.0, burst_ms=100, piece_bytes=1024, urls=None,
+                 filler=None, filler_every_s=4.0, open_timeout_s=0):
         self.url = (url or "").rstrip("/")
         self.urls = {k: (v or "").rstrip("/") for k, v in dict({"pt": url}, **(urls or {})).items() if v}
         self._test_synth = synth
@@ -121,6 +126,10 @@ class Speech:
         self.pace = pace
         self.burst_ms = burst_ms
         self.piece_bytes = piece_bytes
+        self.filler = filler             # a soft sound (PCM bytes) while an open answer is awaited, or None (silence)
+        self.filler_every_s = filler_every_s
+        self.open_timeout_s = open_timeout_s     # longest wait for finish(); 0 = as long as it takes
+        self._ready_made = {}            # (text, lang) -> PCM of the phrases given to prepare()
         self.log = log or (lambda m: print("[speech] %s" % m, file=sys.stderr))
         self._lock = threading.Lock()
         self._job = None
@@ -160,7 +169,33 @@ class Speech:
         return ok
 
     # -- jobs ----------------------------------------------------------------------------------------------
-    def start(self, text, lang="pt"):
+    def prepare(self, phrases):
+        """Makes the audio of fixed phrases [(text, lang), ...] in the background, once, so they start without delay. A
+        voice service that is not up yet is tried again for five minutes; until then the phrase is made when needed."""
+        def work():
+            left = [p for p in phrases if self.has(p[1])]
+            for _ in range(30):
+                for p in list(left):
+                    try:
+                        self._ready_made[p] = self.synth(*(p[:1] if self._test_synth is not None else p))
+                        left.remove(p)
+                    except Exception:  # noqa - not up yet
+                        pass
+                if not left:
+                    return
+                time.sleep(10)
+        threading.Thread(target=work, daemon=True).start()
+
+    def start_open(self, text, lang="pt"):
+        """Like start(), but the audio stays open after this text: finish(job, answer) adds the rest later. The device
+        plays one stream: "Let me think about that." ... a soft sound now and then ... the answer."""
+        return self.start(text, lang, open_=True)
+
+    def finish(self, job, text):
+        """The rest of an open job (None or empty: nothing more to say)."""
+        job.more.put(text)
+
+    def start(self, text, lang="pt", open_=False):
         """Begin making the audio for this answer in that language's voice; cancels the one before (whatever its
         language). Returns the job, or None if empty."""
         chunks = split_chunks(text)
@@ -170,18 +205,42 @@ class Speech:
             if self._job is not None:
                 self._job.cancel.set()
             job = SpeechJob(self._next_id, text, chunks, lang)
+            job.open = open_
             self._next_id += 1
             self._job = job
         threading.Thread(target=self._work, args=(job,), daemon=True).start()
         return job
 
+    def _pieces(self, job):
+        """The job's sentences; for an open job then the sentences of the text that finish() brings."""
+        for chunk in job.chunks:
+            yield chunk
+        if not job.open:
+            return
+        t_end = time.time() + self.open_timeout_s
+        while not job.cancel.is_set():
+            try:
+                text = job.more.get(timeout=0.2)
+            except queue.Empty:
+                if self.open_timeout_s and time.time() > t_end:
+                    self.log("job %d: the rest of the answer never came" % job.id)
+                    return
+                continue
+            rest = split_chunks(text)
+            job.chunks = job.chunks + rest
+            for chunk in rest:
+                yield chunk
+            return
+
     def _work(self, job):
         try:
-            for chunk in job.chunks:
+            for chunk in self._pieces(job):
                 if job.cancel.is_set():
                     break
                 t = time.time()
-                pcm = self._test_synth(chunk) if self._test_synth is not None else self._http_synth(chunk, job.lang)
+                pcm = self._ready_made.get((chunk, job.lang))
+                if pcm is None:
+                    pcm = self._test_synth(chunk) if self._test_synth is not None else self._http_synth(chunk, job.lang)
                 job.synth_ms.append(int((time.time() - t) * 1000))
                 if len(pcm) % 2:
                     pcm = pcm[:-1]
@@ -214,30 +273,76 @@ class Speech:
             job.streamed = True
             return job
 
+    @staticmethod
+    def marker(kind):
+        """14 inaudible samples that tell the StackChan where in the audio she thinks (speech_markers.h in the firmware):
+        1 = "let me think" starts, 2 = she has said it, 3 = the answer starts. Written whole, on a sample boundary."""
+        return struct.pack("<14h", 3, -1, 4, -1, 5, -9, 2, -6, 5, -3, 5, -8, kind, -kind)
+
     def stream(self, job, write):
         """Writes the job's PCM as each sentence becomes ready. Returns the number of audio bytes written.
         If the listener goes away (touch on the device), the rest of the job is cancelled."""
         t_open = time.time()
+        clock = [t_open, 0]              # the pacing counts from here: a time, and the bytes written until then
         retrans0 = tcp_retransmits()
         sent = 0
         out = [0]                        # all bytes written, silence included (for the pacing)
         first = True
+        parts = [0]                      # open job: sentences taken so far
+
+        def mark(kind):
+            data = self.marker(kind)
+            write(data)
+            out[0] += len(data)
 
         def paced(data):
             for i in range(0, len(data), self.piece_bytes or len(data) or 1):
                 piece = data[i:i + (self.piece_bytes or len(data))]
                 if self.pace > 0:
-                    allowed = (time.time() - t_open) * BYTES_PER_SEC * self.pace + BYTES_PER_SEC * self.burst_ms / 1000.0
-                    ahead = out[0] - allowed
+                    allowed = (time.time() - clock[0]) * BYTES_PER_SEC * self.pace + BYTES_PER_SEC * self.burst_ms / 1000.0
+                    ahead = out[0] - clock[1] - allowed
                     if ahead > 0:
                         time.sleep(ahead / (BYTES_PER_SEC * self.pace))
                 write(piece)
                 out[0] += len(piece)
+
+        def next_pcm():
+            """The next sentence. While an open answer is still being worked out: silence at the speed it is played (so
+            the device neither gives up nor piles up silence before the answer), with the soft sound now and then."""
+            if not job.open:
+                return job.q.get(timeout=self.timeout)
+            t_wait, step, played, tone = time.time(), 0.1, 0.0, b""
+            if parts[0] == len(job.lead):
+                mark(2)
+            next_tone = self.filler_every_s
+            while True:
+                try:
+                    pcm = job.q.get(timeout=max(0.0, t_wait + played - time.time()) or 0.001)
+                except queue.Empty:
+                    if job.cancel.is_set():
+                        return None
+                    if self.filler and played >= next_tone:
+                        tone, next_tone = self.filler, next_tone + self.filler_every_s
+                    n = int(BYTES_PER_SEC * step)
+                    piece, tone = tone[:n], tone[n:]
+                    piece += b"\x00" * (n - len(piece))
+                    write(piece)
+                    out[0] += n
+                    played += step
+                    continue
+                if parts[0] == len(job.lead) and pcm is not None:
+                    mark(3)
+                parts[0] += 1
+                if played:               # start the pacing afresh: the wait must not turn into a burst (2026-12-17)
+                    clock[0], clock[1] = time.time(), out[0]
+                return pcm
         try:
+            if job.open:
+                mark(1)
             paced(_silence(self.lead_ms))
             while True:
                 try:
-                    pcm = job.q.get(timeout=self.timeout)
+                    pcm = next_pcm()
                 except queue.Empty:
                     self.log("job %d: no audio for %.0f s - ending the stream" % (job.id, self.timeout))
                     break

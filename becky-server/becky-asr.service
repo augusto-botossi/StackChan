@@ -11,7 +11,7 @@ After=network-online.target
 User=bottos
 WorkingDirectory=/home/bottos/becky
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/home/bottos/asr/venv/bin/python /home/bottos/becky/becky_asr.py --port 8094 --engine parakeet --quant int8 --threads 4
+ExecStart=/home/bottos/asr/venv/bin/python /home/bottos/becky/becky_asr.py --port 8094 --engine parakeet --quant int8 --threads 4 --tinyasr /home/bottos/becky/tinyasr
 Restart=on-failure
 RestartSec=5
 

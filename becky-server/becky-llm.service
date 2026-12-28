@@ -1,0 +1,32 @@
+# /etc/systemd/system/becky-llm.service
+# TRIAL: PolyStrata (commit 5ae4c138) instead of llama-server. Same model file, same port.
+# Go back: sudo bash /home/bottos/src/gemma-think-limit/install/rollback.sh
+[Unit]
+Description=PolyStrata (Gemma 4 26B-A4B QAT, Google's file) for Becky
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=bottos
+WorkingDirectory=/home/bottos/polystrata/src/terminal
+Environment=HOME=/home/bottos/polystrata/home
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/bottos/polystrata/src/terminal/.venv/bin/python /home/bottos/polystrata/src/terminal/serve/server.py --engine strata --config /home/bottos/polystrata/becky.json --port 8082
+# becky-server starts after this unit, so wait here until the model answers (about 5 minutes at most)
+ExecStartPost=/usr/bin/curl -sf -o /dev/null --max-time 5 --retry 300 --retry-delay 1 --retry-max-time 300 --retry-all-errors http://127.0.0.1:8082/v1/models
+TimeoutStartSec=360
+TimeoutStopSec=60
+KillMode=mixed
+Restart=on-failure
+RestartSec=5
+# It can write only in its own folder and reach only this machine: no updates, no internet, no root
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/bottos/polystrata
+PrivateTmp=yes
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+[Install]
+WantedBy=multi-user.target
