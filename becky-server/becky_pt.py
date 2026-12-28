@@ -191,6 +191,8 @@ _TOPIC_RX = (
     (re.compile(r"^quem (inventou|descobriu|escreveu|pintou|fundou|construiu|criou|compôs|dirigiu) (.+)$"), "verb"),
     (re.compile(r"^quando (nasceu|morreu|faleceu) (.+)$"), "when"),
     (re.compile(r"^quando (.+?) (nasceu|morreu|faleceu)$"), "when2"),
+    (re.compile(r"^(?:quando|em que (?:dia|data|século)) (?:foi|foram|aconteceu|ocorreu|começou|terminou|acabou) "
+                r"((?:o|a|os|as) (?!últim|primeir|chover)(?!.*\b(?:que|quando)\b).+)$"), "event"),
     (re.compile(r"^onde (?:fica|está|esta|ficam) (.+)$"), "where"),
     (re.compile(r"^(?:(?:fale|conte|diga|explique|fala|conta)(?: me| -me|-me)? )?(?:algo |um pouco |mais )?sobre (.+)$"),
      "about"),
@@ -215,6 +217,10 @@ def extract_topic(question):
             topic, focus = m.group(2), _WHEN_FOCUS.get(m.group(1))
         elif kind == "when2":
             topic, focus = m.group(1), _WHEN_FOCUS.get(m.group(2))
+        elif kind == "event":
+            if _NOT_GENERAL_PT.search(q):
+                return None
+            topic, focus = m.group(1), "quando"
         else:
             topic, focus = m.group(1), "fica"
         topic = _place(topic)
@@ -235,8 +241,27 @@ def is_open(question):
         and not population_question(question)
 
 
+# Knowledge questions of any other shape ("Quando caiu o Muro de Berlim?", "Qual rio passa por Colônia?"): the
+# Portuguese is_general_question (2026-12-25). Never about the user, the home, the robot, yesterday/today or the future:
+# those keep the sensor prompt, which refuses.
+_WH_PT = re.compile(r"^(?:(?:de|em|com|por|para|a|desde|até) )?(?:quem|qual|quais|quando|onde|como|que|o que|"
+                    r"quant[oa]s?)\b")
+_NOT_GENERAL_PT = re.compile(r"\b(?:eu|mim|me|comigo|gente|nós|te|ti|contigo|seus?|suas?|tenho|tem que|estou|estamos|"
+                             r"vou|vai|vão|vamos|será|serão|que vem|"
+                             r"daqui|perto|vizinh[oa]s?|senhas?|wi-?fi|chefe|piada|história pra|música|rádio|notícias?|agenda|"
+                             r"compromissos?|reuni(?:ão|ões)|tempo (?:lá )?fora|previsão|volume)\b")
+
+
+def is_general(question):
+    """A who/what/which/when/where/how question about the world that no other Portuguese rule knows."""
+    q = norm(question)
+    return bool(_WH_PT.match(q)) and len(q.split()) >= 3 and not _DEICTIC_PT.search(q) \
+        and not _NOT_GENERAL_PT.search(q) and not is_sensor(question) and not task_route(question) \
+        and not office_question(question) and not population_question(question)
+
+
 _SENSOR_RX = re.compile(r"\b(temperatura|graus|quente|frio|calor|umidade|úmido|co2|carbono|o ar|ventila\w*|janelas?|"
-                        r"onde (?:é que )?(?:nós )?estamos|onde (?:é que )?a gente (?:está|esta|tá|ta)|onde (?:eu )?estou|em que lugar|que lugar|localização|localizacao|em que cidade|que cidade|altitude|nível do mar|coordenadas|latitude|longitude|"
+                        r"onde (?:é que )?(?:nós )?estamos|onde (?:é que )?a gente (?:está|esta|tá|ta)|onde (?:eu )?estou|em que lugar|que lugar|localização|localizacao|(?:em )?que cidade(?! (?:fica (?:o|a|os|as) |nasceu |morreu ))|altitude|nível do mar|coordenadas|latitude|longitude|"
                         r"que horas|horas são|que hora)\b")
 PT_TOPIC_PATTERNS = {
     "coordinates": r"\b(coordenadas?|latitude|longitude|gps)\b",

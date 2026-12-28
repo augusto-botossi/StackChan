@@ -89,6 +89,33 @@ class TopicTests(unittest.TestCase):
 
 
 
+class GeneralQuestionTests(unittest.TestCase):
+    """2026-12-25: knowledge questions of any shape go to the model's knowledge instead of the sensor prompt."""
+
+    def test_general(self):
+        for q in ["Quando caiu o Muro de Berlim?", "Qual rio passa por Colônia?", "Em que ano começou a Revolução Francesa?",
+                  "Quem ganhou a Copa do Mundo de 1970?", "Você sabe em que cidade fica o Coliseu?",
+                  "Quantos lados tem um hexágono?", "Como morreu Júlio César?", "De que país é o tango?"]:
+            self.assertTrue(P.is_general(q), q)
+            self.assertFalse(P.is_sensor(q), q)
+
+    def test_event_dates_go_to_wikipedia(self):
+        self.assertEqual(P.extract_topic("Quando foi a Batalha de Lepanto?"), ("batalha de lepanto", "quando"))
+        self.assertEqual(P.extract_topic("Quando terminou a Guerra do Paraguai?"), ("guerra do paraguai", "quando"))
+        for q in ["Quando foi a última vez que choveu?", "Quando começou a chover?", "Quando começou a reunião?",
+                  "Quando foi fundada a cidade de Curitiba?"]:
+            self.assertIsNone(P.extract_topic(q), q)
+
+    def test_not_general(self):
+        for q in ["Que horas são?", "Que dia é hoje?", "O que tenho na agenda amanhã?", "Quais são as notícias de hoje?",
+                  "Quem é o prefeito de Torgau?", "Quantos habitantes tem Torgau?", "Qual é a temperatura?",
+                  "Em que cidade estamos?", "Que cidade fica aqui perto?", "Em que cidade fica a sua casa?",
+                  "Qual é o seu nome?", "Quem é você?", "Qual é a senha do wifi?", "Quem vai ganhar a Copa?",
+                  "Onde estão minhas chaves?", "Como se chama meu vizinho?", "Quem ganhou o jogo ontem?", "Toca uma rádio",
+                  "Bom dia", "Obrigado"]:
+            self.assertFalse(P.is_general(q), q)
+
+
 class Step2RoutingTests(unittest.TestCase):
     """Phase 1 step 2 (2026-12-16): Portuguese task and radio questions."""
 

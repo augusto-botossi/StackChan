@@ -390,11 +390,12 @@ _FOCUS_WORDS = {
     "inventou": ("invent", "criou", "criado", "desenvolv", "patente"), "descobriu": ("descobr", "descoberta"),
     "escreveu": ("escrev", "escrit", "autor", "compôs", "compositor"), "pintou": ("pint",),
     "fundou": ("fund",), "construiu": ("constru",), "dirigiu": ("dirig", "diretor"),
+    "quando": ("em 1", "em 2", " de 1", " de 2", "ocorr", "acontec"),
     "fica": ("fica", "localiz", "situad", "norte", "sul", "leste", "oeste"),
 }
 _NEEDS_DIGIT = {"die", "tall", "high", "long", "big", "large", "wide", "deep", "heavy", "old", "population", "area", "height",
                 "length", "built", "born", "died", "founded", "completed", "opened", "started", "ended", "established",
-                "altura", "área", "nasceu", "morreu"}
+                "altura", "área", "nasceu", "morreu", "quando"}
 
 
 _DATE = (r"(?:\d{1,2}\s+[A-Z][a-z]+\s+\d{3,4}|[A-Z][a-z]+\s+\d{1,2},\s+\d{3,4}|\d{3,4}(?:\s*(?:BC|AD|BCE|CE))?)")

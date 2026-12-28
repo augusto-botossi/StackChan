@@ -1114,7 +1114,7 @@ class Becky:
                 if wiki_hit:
                     wiki_hit["lang"] = "pt" if w is self.wiki_pt else "en"
                     break
-        if not wiki_hit and not sensor and ex and self.open_knowledge and not pq:
+        if not wiki_hit and not sensor and self.open_knowledge and not pq and (ex or P.is_general(question)):
             open_route = True
         if open_route:
             facts_text, system = "", OPEN_PROMPT
