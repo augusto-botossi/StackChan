@@ -7,6 +7,7 @@
 #include "../avatar/decorator.h"
 #include <lvgl.h>
 #include <smooth_lvgl.hpp>
+#include <array>
 #include <cstdint>
 #include <memory>
 
@@ -185,6 +186,24 @@ private:
     bool _has_lifetime              = false;
 
     int _animation_index = 0;
+};
+
+/**
+ * @brief Question marks above the head, appearing one after the other (Becky is thinking)
+ *
+ */
+class QuestionDecorator : public Decorator {
+public:
+    QuestionDecorator(lv_obj_t* parent, uint32_t animationIntervalMs = 600);
+
+    void _update() override;
+
+private:
+    std::array<std::unique_ptr<uitk::lvgl_cpp::Image>, 3> _marks;
+
+    uint32_t _next_animation_tick   = 0;
+    uint32_t _animation_interval_ms = 0;
+    int _step                       = 0;
 };
 
 }  // namespace stackchan::avatar

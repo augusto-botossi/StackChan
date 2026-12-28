@@ -16,6 +16,7 @@
 #include <settings.h>
 #include "board/place_lookup.h"
 #include "board/dell_brain.h"
+#include "board/radio_player.h"
 
 static const std::string_view _tag = "HAL-OfflineAgent";
 
@@ -110,6 +111,9 @@ void Hal::registerOfflineAgentCallbacks(OfflineAgentModule* agent)
         } else if (newState == State::Speaking) {
             hal_bridge::set_display_status(Lang::Strings::SPEAKING);
         } else if (newState == State::Idle) {
+            if (oldState == State::Speaking) {
+                hal_bridge::set_display_status(Lang::Strings::LISTENING);  // stopped while talking: closes the mouth
+            }
             GetHAL().setRgbColor(0, 0, 0, 0);
             GetHAL().refreshRgb();
             hal_bridge::restore_idle_motion();
@@ -126,6 +130,39 @@ void Hal::registerOfflineAgentCallbacks(OfflineAgentModule* agent)
 
     agent->onSpeechText([](const std::string& text) {
         hal_bridge::set_chat_message("assistant", text.c_str());
+    });
+
+    GetHAL().onHeadPetGesture.connect([agent](HeadPetGesture gesture) {
+        if (gesture == HeadPetGesture::Press) agent->notifyHeadTouch();
+    });
+
+    // Thinking: eyes and head look up, question marks above her head (stackchan/modifiers/thinking.h).
+    static int s_thinking_modifier_id = -1;
+    agent->onThinking([agent](OfflineAgentModule::Thinking before, OfflineAgentModule::Thinking now) {
+        using Thinking = OfflineAgentModule::Thinking;
+        const bool speaking = agent->getState() == OfflineAgentModule::State::Speaking;
+        if (now == Thinking::Quiet) {
+            hal_bridge::set_display_status(Lang::Strings::LISTENING);  // only to close the mouth, as for the radio
+            hal_bridge::set_xiaozhi_idle(true);                        // see onStateChange above
+            GetHAL().setRgbColor(0, 0, 0, 50);                         // blue, as in Processing
+            GetHAL().refreshRgb();
+        } else if (before == Thinking::Quiet && speaking && SpeechPlayerPhase() != SpeechPhase::Stopped) {
+            hal_bridge::set_display_status(Lang::Strings::SPEAKING);  // the mouth moves again
+            hal_bridge::set_xiaozhi_idle(true);
+            hal_bridge::clear_chat_messages();  // the caption still says "Let me think about that."
+        }
+
+        LvglLockGuard lock;
+        auto& sc = GetStackChan();
+        if (now != Thinking::Off && s_thinking_modifier_id < 0) {
+            s_thinking_modifier_id = sc.addModifier(std::make_unique<stackchan::ThinkingModifier>());
+        } else if (now == Thinking::Off && s_thinking_modifier_id >= 0) {
+            if (auto* m = static_cast<stackchan::ThinkingModifier*>(sc.getModifier(s_thinking_modifier_id))) {
+                m->restore(sc);
+            }
+            sc.removeModifier(s_thinking_modifier_id);
+            s_thinking_modifier_id = -1;
+        }
     });
 
     // Radio: while the music plays the agent stays in "Speaking". Replace the plain talking mouth by a singing

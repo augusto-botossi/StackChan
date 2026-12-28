@@ -105,6 +105,19 @@ public:
     void onMusicStart(std::function<void()> cb) { _music_start_cb = std::move(cb); }
     void onMusicStop(std::function<void()> cb) { _music_stop_cb = std::move(cb); }
 
+    // The user touched the head (a new touch, not a held one). Safe from any task. While she listens, or speaks in her
+    // own voice, a touch on the head or the screen ends the conversation, as with the radio.
+    void notifyHeadTouch() { _head_touched = true; }
+
+    // The thinking face: on while an answer takes long (from the moment of the wait chime), and on a hard question
+    // from "Let me think about that." until the answer starts (the markers in the audio, see speech_markers.h).
+    enum class Thinking {
+        Off,
+        On,
+        Quiet,  // on, and she is silent although the state is Speaking: the mouth must not move
+    };
+    void onThinking(std::function<void(Thinking before, Thinking now)> cb) { _thinking_cb = std::move(cb); }
+
     // Optional: fired with the raw ASR text right before it's sent to
     // the LLM. Returns the text to actually send (unchanged, or with
     // sensor data appended). This is how GPS/environment sensor
@@ -145,6 +158,15 @@ private:
     std::function<void()> _music_start_cb;
     std::function<void()> _music_stop_cb;
     PromptAugmentCallback _prompt_augment_cb;
+
+    std::function<void(Thinking, Thinking)> _thinking_cb;
+    Thinking _thinking = Thinking::Off;  // poll task only
+    uint32_t _processing_since_ms = 0;   // poll task only: 0 = not in State::Processing
+    void updateThinking();
+    std::atomic<bool> _head_touched{false};
+    bool _screen_was_touched = true;  // poll task only: a finger already on the screen when she starts to listen is no touch
+    void updateTouch();
+    void stopByTouch();
 
     void setState(State newState);
 

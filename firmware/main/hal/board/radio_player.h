@@ -16,6 +16,8 @@
 
 #include <functional>
 
+#include "speech_markers.h"
+
 #ifndef RADIO_PLAYER
 #define RADIO_PLAYER 1
 #endif
@@ -48,6 +50,9 @@ bool SpeechPlayerTakeArmed();
 // on_stopped(got_audio) is called once, from the player task; got_audio == false means nothing arrived (404, no Wi-Fi):
 // the caller then lets MeloTTS read the text.
 bool SpeechPlayerStart(std::function<void(bool got_audio)> on_stopped);
+
+// Where the speech being played is: thinking or answering (speech_markers.h). Safe from any task.
+SpeechPhase SpeechPlayerPhase();
 
 // Asks the player to stop (safe from any task). Stops the radio and the speech alike.
 void RadioPlayerStop();

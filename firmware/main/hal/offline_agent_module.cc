@@ -11,6 +11,16 @@
 #ifndef OFFLINE_AGENT_EXT_CUE_MS
 #define OFFLINE_AGENT_EXT_CUE_MS 2500
 #endif
+// Pause that ends a question, in seconds.
+#ifndef OFFLINE_AGENT_END_OF_SPEECH_S
+#define OFFLINE_AGENT_END_OF_SPEECH_S 0.9
+#endif
+
+// The thinking face appears together with the wait chime.
+#ifndef OFFLINE_AGENT_THINKING_FACE_MS
+#define OFFLINE_AGENT_THINKING_FACE_MS 2500
+#endif
+
 // The agent gives up on the Dell: Wi-Fi wait 5 s + connect and first data (10 s each) must fit.
 #ifndef OFFLINE_AGENT_EXT_TIMEOUT_MS
 #define OFFLINE_AGENT_EXT_TIMEOUT_MS 25000
@@ -774,6 +784,9 @@ bool OfflineAgentModule::setupVad()
         "vad", "vad.setup",
         [&](ArduinoJson::JsonObject data) {
             data["model"] = "silero-vad";
+            // How long a pause ends the question, in seconds (the unit's default is 0.5: "Think carefully ..." and a
+            // short breath was taken as the whole question, 2026-12-28). Every answer starts later by the difference.
+            data["silero_vad.min_silence_duration"] = OFFLINE_AGENT_END_OF_SPEECH_S;
             data["response_format"] = "vad.bool";
             auto input = data["input"].to<ArduinoJson::JsonArray>();
             input.add("sys.pcm");
@@ -977,7 +990,11 @@ void OfflineAgentModule::update()
     if (_own_voice_active && _own_voice_ended.load()) {
         _own_voice_active = false;
         _own_voice_ended  = false;
-        if (_own_voice_got_audio.load()) {
+        // _head_touched as well: a touch in the player's last moments no longer reaches the player.
+        const bool head_touched = _head_touched.exchange(false);
+        if (head_touched || SpeechPlayerPhase() == SpeechPhase::Stopped) {
+            stopByTouch();
+        } else if (_own_voice_got_audio.load()) {
             mclog::tagInfo(_tag, "Own-voice answer finished");
             handleMelottsFinished(true);  // same end as MeloTTS: radio if armed, else the follow-up window
         } else {
@@ -1171,6 +1188,63 @@ void OfflineAgentModule::update()
             setState(State::Idle);
         }
     }
+
+    updateTouch();
+    updateThinking();
+}
+
+// A touch while she listens (green LED). While she speaks in her own voice or plays the radio the player handles it.
+void OfflineAgentModule::updateTouch()
+{
+    if (_state == State::Listening || _state == State::FollowUp) {
+        const bool screen = hal_bridge::get_touch_point().num > 0;
+        const bool screen_touched = screen && !_screen_was_touched;
+        _screen_was_touched = screen;
+        if (_head_touched.exchange(false) || screen_touched) stopByTouch();
+        return;
+    }
+    _screen_was_touched = true;
+    if (!(_state == State::Speaking && _own_voice_active)) _head_touched = false;
+}
+
+// Ends the conversation: LED off, the wake word starts a new one. Also drops what was to follow the current text.
+void OfflineAgentModule::stopByTouch()
+{
+    mclog::tagInfo(_tag, "Stopped by touch (state {}) - back to the wake word", (int)_state);
+    _finish_queued = true;
+    _local_after_speech.clear();
+    RadioPlayerTakeArmed();
+    endFollowUpWindow();  // vad/asr stay dormant until the next wake word
+    setState(State::Idle);
+}
+
+// Derived from the state in every cycle, so whatever ends the wait (answer, error, touch) also ends the thinking face.
+void OfflineAgentModule::updateThinking()
+{
+    const uint32_t now = esp_timer_get_time() / 1000;
+    if (_state != State::Processing) {
+        _processing_since_ms = 0;
+    } else if (_processing_since_ms == 0) {
+        _processing_since_ms = now;
+    }
+
+    Thinking want = Thinking::Off;
+    if (_state == State::Processing) {
+        if (now - _processing_since_ms > OFFLINE_AGENT_THINKING_FACE_MS) want = Thinking::On;
+    } else if (_state == State::Speaking && _own_voice_active) {
+        switch (SpeechPlayerPhase()) {
+            case SpeechPhase::NotStarted: want = _thinking; break;  // no sound yet: leave the face as it is
+            case SpeechPhase::Thinking: want = Thinking::On; break;
+            case SpeechPhase::Quiet: want = Thinking::Quiet; break;
+            case SpeechPhase::Answer: break;
+            case SpeechPhase::Stopped: break;  // touched: face off at once, closing the stream may take seconds
+        }
+    }
+    if (want == _thinking) return;
+    const Thinking before = _thinking;
+    _thinking = want;
+    mclog::tagInfo(_tag, "Thinking face: {} -> {}", (int)before, (int)want);
+    if (_thinking_cb) _thinking_cb(before, want);
 }
 
 void OfflineAgentModule::handleLine(const std::string& jsonLine)

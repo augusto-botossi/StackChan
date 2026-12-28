@@ -54,6 +54,8 @@ constexpr int    kSpeechTailMs          = 150;    // silence after the last word
 
 std::atomic<int64_t> g_armed_at_ms{0};
 std::atomic<int64_t> g_speech_armed_at_ms{0};
+std::atomic<SpeechPhase> g_phase{SpeechPhase::NotStarted};  // speech mode: set by the markers in the audio
+std::atomic<bool> g_touched{false};      // the user stopped the player
 std::atomic<bool> g_speech{false};       // true while the player runs in speech mode
 const char* g_url = RADIO_STREAM_URL;
 std::atomic<bool> g_running{false};
@@ -217,6 +219,7 @@ void WatcherRun()
         if (hal_bridge::get_touch_point().num > 0) {
             if (++touched_samples >= 2) {
                 ESP_LOGI(TAG, "screen touched - stopping");
+                g_touched = true;
                 g_stop = true;
                 break;
             }
@@ -240,6 +243,7 @@ void PlayerRun()
     auto head_connection = GetHAL().onHeadPetGesture.connect([](HeadPetGesture g) {
         if (g == HeadPetGesture::Press || g == HeadPetGesture::SwipeForward || g == HeadPetGesture::SwipeBackward) {
             ESP_LOGI(TAG, "head touched - stopping");
+            g_touched = true;
             g_stop = true;
         }
     });
@@ -269,6 +273,8 @@ void PlayerRun()
             size_t have = 0;
             int rs_phase = 0;  // resampler state
             int rs_last  = 0;
+            SpeechMarkerFinder markers;
+            g_phase = SpeechPhase::Answer;  // until a marker says otherwise
             int64_t last_data_ms = NowMs();
             int64_t last_log_ms  = NowMs();
             uint32_t last_rx     = g_rx_bytes;
@@ -293,6 +299,8 @@ void PlayerRun()
                     samples.reserve(usable / 2 * 3 / 2 + 3);
                     for (size_t i = 0; i < usable / 2; i++) {
                         const int cur = in[i];
+                        SpeechPhase phase;
+                        if (g_speech && markers.feed(in[i], phase)) g_phase = phase;
                         while (rs_phase < 3) {
                             samples.push_back(static_cast<int16_t>(rs_last + (cur - rs_last) * rs_phase / 3));
                             rs_phase += 2;
@@ -380,7 +388,8 @@ bool SpeechPlayerStart(std::function<void(bool got_audio)> on_stopped)
 {
     // g_got_data is still valid when the player task calls on_stopped (it is reset only by the next start)
     return StartPlayer(SPEECH_STREAM_URL, true, [cb = std::move(on_stopped)]() {
-        if (cb) cb(g_got_data.load());
+        // A touch before the first sound is a stop too, not "no audio": the module must not read the text then.
+        if (cb) cb(g_got_data || g_touched);
     });
 }
 
@@ -396,6 +405,8 @@ static bool StartPlayer(const char* url, bool speech, std::function<void()> on_s
     g_speech       = speech;
     g_stop         = false;
     g_got_data     = false;
+    g_phase        = SpeechPhase::NotStarted;
+    g_touched      = false;
     g_reader_done  = false;
     g_watcher_done = false;
     g_on_stopped   = std::move(on_stopped);
@@ -429,6 +440,11 @@ static bool StartPlayer(const char* url, bool speech, std::function<void()> on_s
     WorkerGo(g_watcher_worker);
     WorkerGo(g_player_worker);
     return true;
+}
+
+SpeechPhase SpeechPlayerPhase()
+{
+    return g_touched ? SpeechPhase::Stopped : g_phase.load();
 }
 
 void RadioPlayerStop()
@@ -499,6 +515,7 @@ bool RadioPlayerStart(std::function<void()>) { return false; }
 void SpeechPlayerArm() {}
 bool SpeechPlayerTakeArmed() { return false; }
 bool SpeechPlayerStart(std::function<void(bool)>) { return false; }
+SpeechPhase SpeechPlayerPhase() { return SpeechPhase::NotStarted; }
 void RadioPlayerStop() {}
 bool RadioPlayerActive() { return false; }
 void WaitCuePlay() {}
