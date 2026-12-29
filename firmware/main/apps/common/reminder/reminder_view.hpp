@@ -6,6 +6,7 @@
 #pragma once
 #include <cstdint>
 #include <lvgl.h>
+#include <lvgl_theme.h>
 #include <hal/hal.h>
 #include <smooth_lvgl.hpp>
 #include <uitk/short_namespace.hpp>
@@ -52,7 +53,12 @@ public:
         _msg->setText(message);
         _msg->setWidth(256);
         _msg->setTextAlign(LV_TEXT_ALIGN_CENTER);
-        _msg->setTextFont(&lv_font_montserrat_24);
+        // The caption font, because Montserrat has no accented letters: "você" would show as "voc".
+        auto* theme = LvglThemeManager::GetInstance().GetTheme("light");
+        if (theme != nullptr) {
+            _msg_font = theme->text_font();
+        }
+        _msg->setTextFont(_msg_font ? _msg_font->font() : &lv_font_montserrat_24);
         _msg->setTextColor(lv_color_hex(0x47330A));
 
         _btn_ok = std::make_unique<uitk::lvgl_cpp::Button>(_panel->get());
@@ -86,6 +92,7 @@ public:
     }
 
 private:
+    std::shared_ptr<LvglFont> _msg_font;  // before the labels, so that it outlives them
     std::unique_ptr<uitk::lvgl_cpp::Container> _panel;
     std::unique_ptr<uitk::lvgl_cpp::Container> _msg_panel;
     std::unique_ptr<uitk::lvgl_cpp::Image> _bell;

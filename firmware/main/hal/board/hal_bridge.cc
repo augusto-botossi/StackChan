@@ -14,6 +14,8 @@
 #include <application.h>
 #include <board.h>
 #include <display.h>
+#include <lvgl_font.h>
+#include <memory>
 #include <mutex>
 #include <assets.h>
 #include <settings.h>
@@ -109,6 +111,21 @@ void ensure_avatar_created()
 {
     auto display = static_cast<DISPLAY_TYPE*>(Board::GetInstance().GetDisplay());
     display->SetupUI();
+
+    // SetupUI() leaves the speech bubble on Montserrat 16, which has no accented letters: "Você" showed as "Voc".
+    // The AI Assistant gets its caption font from Assets::Apply(), which this app never calls. Use the same font here;
+    // it is already in the assets partition and is read from flash.
+    void* data  = nullptr;
+    size_t size = 0;
+    if (Assets::GetInstance().GetAssetData("font_noto_sans_common_20_4.bin", data, size) &&
+        display->SetTextFont(std::make_shared<LvglCBinFont>(data))) {
+        return;
+    }
+    // No font asset: the font inside the firmware has the letters too, but not signs such as “ ” – …
+    ESP_LOGW(_tag, "caption font asset not found, using the built-in font");
+    if (display->GetTheme() != nullptr) {
+        display->SetTheme(display->GetTheme());
+    }
 }
 
 void set_chat_message(const char* role, const char* content)
