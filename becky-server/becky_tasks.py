@@ -56,7 +56,26 @@ def is_news_request(q):
     if len(words) > 9 or NEWS_META_RE.search(q):
         return False
     return bool(NEWS_CUE_RE.search(q))
-TIME_RE = re.compile(r"\b(what time|time is it|current time|what'?s the time|tell me the time|the time now)\b", re.I)
+TIME_RE = re.compile(r"\b(what time|time is it|current time|what(?:'?s| is) the time|tell me the time|the time now)\b", re.I)
+# "What time does the museum open?" and "What time is it in Tokyo?" are not for the clock on this machine (2026-12-29): what
+# is left of the question without these words must be empty, or, after "what time is it", not be another place or an event
+_TIME_FILL_RE = re.compile(r"\b(hey|hi|hello|ok|okay|and|so|but|well|um|uh|please|becky|stackchan|thanks?|thank you|now|right|just|exactly|exact|"
+                           r"current(ly)?|today|at the moment|at this moment|here|again|(can|could|would|will) you|tell me|say|do you know|"
+                           r"do you have|have you got|i want to know|i would like to know|i wonder|is|it's|what's|it|the|what|time|we have|do we have|for me|"
+                           r"in (germany|here)|at home|give me|check|if|know|me|you|sorry|oh)\b", re.I)
+_TIME_ELSE_RE = re.compile(r"\btime (is it|it is|it's)( now| right now| currently)?,? (in|at|for|when|on|going|supposed|best|over|there|that|until|to)\b"
+                           r"(?! (here|home|germany|the moment|this moment|now)\b)", re.I)
+
+
+def is_time_request(q):
+    q = (q or "").replace("\u2019", "'")
+    if not TIME_RE.search(q):
+        return False
+    if re.search(r"\btime (is it|it is)\b", q, re.I):
+        return not _TIME_ELSE_RE.search(q)
+    return not re.search(r"\w", _TIME_FILL_RE.sub(" ", q).replace("'", ""))
+
+
 # also the usual speech-recognition slips: "What days today?", "the day of today", "what's today"
 DATE_RE = re.compile(r"\b(what days? (is )?(it|today)|what days? to ?date|what day today|what date|today'?s date|which day|day is it|date is it|date today|"
                      r"what is today|what'?s today|day of (the )?(today|week|month)|day of today|"
@@ -119,7 +138,7 @@ class Tasks:
             return "calendar", self.day_agenda(1 if TOMORROW_RE.search(q) else 0)
         if is_news_request(q):
             return "news", self.headlines()
-        if TIME_RE.search(q):
+        if is_time_request(q):
             return "time", "It is %s." % spoken_time(self.now(), self.clock)
         if DATE_RE.search(q):
             n = self.now()

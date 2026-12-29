@@ -92,6 +92,14 @@ def split_chunks(text, max_chars=160, first_max=60, first_min=15):
             if m.end() >= first_min and len(head) - m.end() >= first_min:
                 out[0:1] = [head[:m.end()].strip(), head[m.end():].strip()]
                 break
+    elif len(out) > 1 and len(out[0]) < first_min and len(out[1]) > first_max:
+        # "Sim." is over before a long second sentence is made: up to a second of silence (2026-12-29). Its first part
+        # is ready sooner.
+        head = out[1]
+        for m in re.finditer(r",\s", head):
+            if m.end() >= first_min and len(head) - m.end() >= first_min:
+                out[1:2] = [head[:m.end()].strip(), head[m.end():].strip()]
+                break
     return out
 
 

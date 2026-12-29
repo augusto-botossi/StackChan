@@ -3,7 +3,15 @@
 F=0
 ok()  { echo "OK       $*"; }
 bad() { echo "PROBLEM  $*"; F=1; }
-for i in $(seq 90); do curl -sf -m 2 -o /dev/null http://127.0.0.1:8090/health && break; sleep 2; done
+U=${URL:-http://127.0.0.1:8090}; W=1       # after a restart: wait until the server answers AND the model is loaded (3 minutes at most)
+for i in $(seq ${TRIES:-180}); do
+  H=$(curl -sf -m 2 "$U/health") && [ "$(jq -r .warming <<<"$H")" = false ] && { W=0; break; }
+  [ "$i" = 3 ] && echo "         waiting until she is awake ..."
+  sleep 1
+done
+if [ $W = 1 ] && [ -n "$H" ]; then
+  echo "She is still waking up. This is not an error and nothing has to be undone: run this check again in a few minutes."; exit 2
+fi
 for u in becky-llm becky-server; do
   if systemctl is-active -q $u; then ok "$u is running"; else bad "$u is not running"; fi
 done
@@ -13,7 +21,7 @@ echo "         Portuguese voice: $(curl -s -m 3 http://127.0.0.1:8093/health | j
 echo "         English voice: $(curl -s -m 3 http://127.0.0.1:8095/health | jq -r .speaker | sed 's/^bf_isabella$/Isabella (bf_isabella)/')"
 if ss -Hltn "sport = :8082" | grep -q '127.0.0.1:8082'; then ok "the model can be reached only from the tower"; else bad "nothing listens on 127.0.0.1:8082"; fi
 while IFS='|' read -r q want; do
-  r=$(jq -n --arg q "$q" '{question:$q}' | curl -s -m 300 -w '\n%{time_total}' -H 'Content-Type: application/json' -d @- http://127.0.0.1:8090/ask)
+  r=$(jq -n --arg q "$q" '{question:$q}' | curl -s -m 300 -w '\n%{time_total}' -H 'Content-Type: application/json' -d @- "$U/ask")
   a=$(head -n 1 <<<"$r" | jq -r '.answer // .error // "no answer"' 2>/dev/null)
   if grep -qiE "$want" <<<"$a"; then ok "$(tail -n 1 <<<"$r") s  $q -> $a"; else bad "$(tail -n 1 <<<"$r") s  $q -> $a"; fi
 done < <(cat <<'END'
@@ -34,5 +42,5 @@ END
 echo "         graphics memory: $(nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader)"
 echo "         RAM available: $(free -g | awk 'NR==2{print $7}') GB"
 echo "         automatic restarts: model $(systemctl show becky-llm -p NRestarts --value), server $(systemctl show becky-server -p NRestarts --value)"
-if [ $F = 0 ]; then echo "All good."; else echo "Something is wrong. To go back: sudo bash /home/bottos/src/gemma-think-limit/install/rollback.sh"; fi
+if [ $F = 0 ]; then echo "All good."; else echo "Something is wrong. Undo nothing yet: run it once more, and if it stays, show Claude this output."; fi
 exit $F

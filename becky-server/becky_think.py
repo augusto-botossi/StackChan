@@ -181,6 +181,16 @@ def looks_hard(question):
     return None
 
 
+_NOTES = re.compile(r"(?:^|\n)[ \t]*(?:<\|?channel\|?>[ \t]*)?(?:thought|analysis)[ \t]*\n", re.I)
+
+
+def without_notes(text):
+    """Rarely the model answers first and only then writes "thought" and its working notes, all as the answer (seen
+    2026-12-29; she would have read them aloud). -> (what to say, the notes)"""
+    m = _NOTES.search(text or "")
+    return (text[:m.start()].strip(), text[m.end():].strip()) if m else (text, "")
+
+
 def soft_tone(rate=16000, ms=260, hz=660.0, amplitude=2600):
     """A quiet, rounded note (16-bit mono PCM) heard now and then while she thinks."""
     n = rate * ms // 1000

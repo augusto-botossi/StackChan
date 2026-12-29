@@ -273,5 +273,13 @@ class QuickResend(unittest.TestCase):
         b.close()
 
 
+class ShortStart(unittest.TestCase):
+    def test_short_first_sentence(self):
+        import becky_speech
+        c = becky_speech.split_chunks("Sim. Amanhã provavelmente vai chover em boa parte do dia, a chance é de 95 por cento.")
+        self.assertEqual(c, ["Sim.", "Amanhã provavelmente vai chover em boa parte do dia,", "a chance é de 95 por cento."])
+        self.assertEqual(becky_speech.split_chunks("Não. Hoje não deve chover."), ["Não.", "Hoje não deve chover."])
+
+
 if __name__ == "__main__":
     unittest.main()

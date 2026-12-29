@@ -265,7 +265,7 @@ def is_general(question):
 
 _SENSOR_RX = re.compile(r"\b(temperatura|graus|quente|frio|calor|umidade|úmido|co2|carbono|o ar|ventila\w*|janelas?|"
                         r"onde (?:é que )?(?:nós )?estamos|onde (?:é que )?a gente (?:está|esta|tá|ta)|onde (?:eu )?estou|em que lugar|que lugar|localização|localizacao|(?:em )?que cidade(?! (?:fica (?:o|a|os|as) |nasceu |morreu ))|altitude|nível do mar|coordenadas|latitude|longitude|"
-                        r"que horas|horas são|que hora)\b")
+                        r"horas são)\b")
 PT_TOPIC_PATTERNS = {
     "coordinates": r"\b(coordenadas?|latitude|longitude|gps)\b",
     "town": r"\b(onde (?:é que )?(?:nós )?estamos|onde (?:é que )?a gente (?:está|esta|tá|ta)|onde (?:eu )?estou|em que lugar|que lugar|localização|localizacao|que cidade|em que cidade|cidade|lugar|perto)\b",
@@ -279,7 +279,7 @@ _FACT_ORDER = ["town", "coordinates", "temperature", "humidity", "co2", "altitud
 
 
 def is_sensor(question):
-    return bool(_SENSOR_RX.search(norm(question)))
+    return bool(_SENSOR_RX.search(norm(question))) or is_clock(question)
 
 
 def fact_topics(question):
@@ -332,8 +332,24 @@ _NEWS_PT = re.compile(r"\b(?:not[íi]cias?|manchetes?)\b")
 _NEWS_CUE_PT = re.compile(r"\b(?:quais|qual|me (?:conta|conte|diz|diga|d[áa]|fala|fale|l[êe])|[úu]ltimas|principais|"
                           r"hoje|de hoje|tem|h[áa]|alguma|algumas|l[êe]|leia|ler|ouvir|novas|resumo|toca|toque)\b")
 _NEWS_META_PT = re.compile(r"\b(?:falsas?|fake|o que (?:é|são|e|sao) (?:uma )?not[íi]cias?)\b")
-_TIME_PT = re.compile(r"\b(?:que horas?|horas s[ãa]o|qual (?:é |e )?a hora|me (?:diz|diga|fala) as horas|hora certa|"
+_TIME_PT = re.compile(r"\b(?:que horas?|horas s[ãa]o|qual (?:é |e )?a hora|me (?:diz|diga|fala) as horas|^(?:(?:pode |poderia )?(?:me )?(?:falar|dizer) )?as horas$|hora certa|"
                       r"horas agora|hora agora)\b")
+# "A que horas abre o museu?", "Que horas são em Tóquio?" are not for the clock (2026-12-29)
+_CLOCK_SURE_PT = re.compile(r"\b(?:horas? s[ãa]o|hora (?:é|e|eh) (?:essa|agora|esta)|horas? (?:é|e|eh)(?: agora)?$|as horas|hora certa)\b")
+_CLOCK_ELSE_PT = re.compile(r"\bhoras?(?: s[ãa]o| é| certa)?(?: agora| neste momento)? (?:em|no|na|nos|nas|quando|de|do|da|para|pra) (?!casa\b|aqui\b|alemanha\b|momento\b|mim\b)|\bhoras?(?: s[ãa]o| é)?(?: agora)? (?:l[áa]|a[íi])$")
+_CLOCK_FILL_PT = re.compile(r"\b(?:oi|ol[áa]|ei|ok|okay|e|é|eh|mas|ent[ãa]o|bom|bem|por favor|becky|stackchan|obrigad[oa]|agora|mesmo|certinho|exatamente|exata|certa|"
+                            r"atual|hoje|aqui|neste momento|no momento|de novo|voc[êe]|sabe|pode|me|diz|diga|dizer|fala|fale|falar|quero|queria|saber|"
+                            r"que|qual|a|as|o|horas?|s[ãa]o|tem|temos|ser[áa]|em casa|na alemanha|se)\b")
+
+
+def is_clock(question):
+    """Is it the time of day that is asked for? Not the time at which something happens, nor the time elsewhere."""
+    q = norm(question)
+    if not _TIME_PT.search(q) or _CLOCK_ELSE_PT.search(q) or re.match(r"(?:e )?(?:a|at[ée]|desde|para|por volta de|l[áa] pelas) que horas?\b", q):
+        return False
+    return bool(_CLOCK_SURE_PT.search(q)) or not re.search(r"\w", _CLOCK_FILL_PT.sub(" ", q))
+
+
 _DATE_PT = re.compile(r"\b(?:que dia (?:é|e|eh|cai|ser[áa])|qual (?:é |e )?a data|data de hoje|dia de hoje|"
                       r"em que dia (?:estamos|n[óo]s estamos)|que dia da semana|dia do m[êe]s)\b")
 _STATUS_PT = re.compile(r"\b(?:como (?:est[áa]|est[ãa]o|anda) (?:tudo|as coisas)|situa[çc][ãa]o|vis[ãa]o geral|"
@@ -351,7 +367,7 @@ def task_route(question):
     if _NEWS_PT.search(q) and not _NEWS_META_PT.search(q) and not re.search(r"\br[áa]dio\b", q) and \
             (_NEWS_CUE_PT.search(q) or len(q.split()) <= 3):
         return "news", 0
-    if _TIME_PT.search(q):
+    if is_clock(question):
         return "time", 0
     if _DATE_PT.search(q):
         return "date", tomorrow

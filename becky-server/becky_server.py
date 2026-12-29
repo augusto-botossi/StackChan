@@ -76,6 +76,10 @@ try:
     import becky_talk
 except ImportError:      # longer conversations (--talk-minutes) are off without becky_talk.py
     becky_talk = None
+try:
+    import becky_weather
+except ImportError:      # the weather forecast (--weather) is off without becky_weather.py
+    becky_weather = None
 
 # ----------------------------------------------------------------------------
 # Settings
@@ -733,6 +737,8 @@ class Becky:
         self.talk = None                 # becky_talk.Talk: the conversation so far (--talk-minutes)
         self.resolved = None             # (as asked, written out in full) of the last follow-up
         self.think_hard = 0              # --think-hard: 0 = never think, -1 = no limit, N = at most N thinking tokens
+        self.weather = None              # --weather: becky_weather.Weather, the forecast from the internet
+        self.weather_last = None         # (the last weather question, time), for "And tomorrow?"
         self.lang_mode = "en"            # "pt" after "Let's speak Portuguese" (kept in memory: a restart is English)
 
     # -- Model server: Ollama /api/chat or an OpenAI-compatible /v1/chat/completions ---------------------
@@ -867,6 +873,11 @@ class Becky:
             return "", thought, stopped[0]
         if why is None:                  # the stream broke off: a crash, not an answer
             raise RuntimeError("the model server stopped in the middle of the answer")
+        text, notes = becky_think.without_notes(text)
+        if notes:
+            print("[think] notes in the answer, taken out: %r" % notes[:80], file=sys.stderr)
+            thought = (thought + "\n" + notes).strip()
+            why = why if text else "repeating"       # only notes: the answer is asked for once more, from them
         return text, thought, why
 
     def answer_from_notes(self, question, lang, thought):
@@ -898,6 +909,16 @@ class Becky:
         self.write_log(result)
         return result
 
+    def not_awake(self, base, question, lang, t0):
+        """A question to be worked out, while the model is still loading: say so, before the clock or the calendar takes it
+        ("... A que horas termina?" got the current time, 2026-12-29)."""
+        if not self.warming or not self.think_hard or becky_think is None or not becky_think.looks_hard(question):
+            return None
+        result = dict(base, ok=False, model=self.model, answer=becky_pt.WARMING_MESSAGE_PT if lang == "pt" else WARMING_MESSAGE,
+                      error="model is still loading", ms={"total": int((time.time() - t0) * 1000)})
+        self.write_log(result)
+        return result
+
     def follow_up(self, question, lang):
         """"What year was that?" -> "What year was Brazil discovered?", from the last questions and answers
         (becky_follow); None when it does not point back, is about here and now, or the rewrite fails a check."""
@@ -915,8 +936,8 @@ class Becky:
             here = becky_pt.is_sensor(question) or becky_pt.task_route(question)
         else:
             here = _sensor_question(question) or (becky_tasks is not None and (
-                becky_tasks.is_news_request(question) or any(rx.search(question) for rx in (
-                    becky_tasks.NEXT_RE, becky_tasks.CAL_RE, becky_tasks.TIME_RE, becky_tasks.DATE_RE, becky_tasks.STATUS_RE))))
+                becky_tasks.is_news_request(question) or becky_tasks.is_time_request(question) or any(rx.search(question) for rx in (
+                    becky_tasks.NEXT_RE, becky_tasks.CAL_RE, becky_tasks.DATE_RE, becky_tasks.STATUS_RE))))
         if here and not becky_follow.about_the_past(question):
             return None
         why, full = [], None
@@ -1094,6 +1115,28 @@ class Becky:
                                    [{"role": "user", "content": "Hm."}], 1)
             except Exception:  # noqa
                 pass
+
+    def weather_answer(self, base, question, lang, t0):
+        """The forecast (becky_weather), by code from the numbers of the service; None when the question is about
+        something else (the room, general knowledge ...)."""
+        if self.weather is None or self.think_this:
+            return None
+        req = becky_weather.parse(question, lang)
+        if self.weather_last and time.time() - self.weather_last[1] <= becky_weather.FOLLOW_SECONDS:
+            req = req or becky_weather.follow(question, lang, self.weather_last[0])
+            req = req and becky_weather.refine(req, self.weather_last[0])
+        if req is None:
+            return None
+        got = self.weather.answer(req, lang)
+        if got["status"] == "not_weather":
+            return None
+        note = {k: got[k] for k in ("status", "age_s", "ms_net", "place", "error") if got.get(k) is not None}
+        print("[weather] %r -> %s" % (question, note), file=sys.stderr)
+        result = dict(base, skill="weather", answer=got["text"], model=None, weather=note,
+                      ms={"total": int((time.time() - t0) * 1000)})
+        self.write_log(result)
+        self.weather_last = (dict(req, which=got["which"]), time.time())
+        return result
 
     def about_answer(self, base, question, lang, t0):
         """A question about StackChan, the robot itself: Wikipedia has no article, so from becky_think.ABOUT; else None."""
@@ -1305,7 +1348,9 @@ class Becky:
                 return result
 
         base = {"ok": True, "question": question, "facts": "", "raw": "", "guard": []}
-        result = self.no_question(base, question, "en", t0)
+        result = self.no_question(base, question, "en", t0) or self.not_awake(base, question, "en", t0)
+        if result is None:
+            result = self.weather_answer(base, question, "en", t0)
         if result is not None:
             return result
         # hard questions (several steps) are worked out with thinking; before the tasks, which would take "My
@@ -1560,7 +1605,9 @@ class Becky:
                     r["action"] = action
                 print("[pt radio] %r -> %r -> %r" % (question, command, text), file=sys.stderr)
                 return finish(r)
-        result = self.no_question(base, question, "pt", t0)
+        result = self.no_question(base, question, "pt", t0) or self.not_awake(base, question, "pt", t0)
+        if result is None:
+            result = self.weather_answer(base, question, "pt", t0)
         if result is not None:
             return result
         full = self.follow_up(question, "pt")    # "Em que ano foi isso?": written out from the last exchange
@@ -1736,6 +1783,11 @@ class Becky:
         return r
 
     def write_log(self, result):
+        if result.get("skill") not in ("weather", "radio"):
+            self.weather_last = None             # "And tomorrow?" now belongs to something else
+            if becky_weather is not None and not result.get("skill") and re.search(r"The (?:temperature|humidity) here is",
+                                                                                   result.get("facts") or ""):
+                self.weather_last = (becky_weather.ROOM, time.time())
         if becky_follow is not None:
             keep = becky_follow.worth_keeping(result)
             if keep is not None:
@@ -2113,6 +2165,9 @@ def main():
     ap.add_argument("--home-place", default="", metavar="TOWN,COUNTRY",
                     help='home place used when the device sends no GPS position, e.g. Recklinghausen,Germany '
                          '(answers say "at home in ..."); empty = none. Not the radio\'s --home-country')
+    ap.add_argument("--weather", default="", metavar="FILE",
+                    help="the weather forecast from Open-Meteo.com (becky_weather.py); FILE holds the rounded home position "
+                         "(becky_weather.py --set LAT LON); default: off, nothing is asked on the internet")
     ap.add_argument("--clips", default="~/becky/clips",
                     help="folder where every /ask_audio recording is kept as a WAV with clips/index.jsonl ('' = none)")
     ap.add_argument("--log", default="becky_server_log.jsonl")
@@ -2202,6 +2257,13 @@ def main():
     if args.home_place:
         becky.home = args.home_place
         print("Home (when no GPS position arrives): %s" % args.home_place)
+    if args.weather:
+        if becky_weather is None:
+            print("note: becky_weather.py not found next to the server - no weather forecast")
+        else:
+            becky.weather = becky_weather.Weather(args.weather)
+            print("Weather forecast: Open-Meteo.com, home position %s" % ("set" if becky.weather.home() else
+                                                                          "NOT set yet (%s)" % args.weather))
     if args.asr_url:
         if becky_hearing is None:
             print("note: becky_hearing.py not found next to the server - /ask_audio is off")

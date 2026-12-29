@@ -271,5 +271,13 @@ class Flow(unittest.TestCase):
         self.assertFalse(any(b.get("stream") for b in FakeModel.bodies))
 
 
+class Notes(unittest.TestCase):
+    def test_notes_after_the_answer(self):
+        self.assertEqual(bt.without_notes("You will arrive at 17:25.\nthought\n* User question: ..."), ("You will arrive at 17:25.", "* User question: ..."))
+        self.assertEqual(bt.without_notes("thought\nonly notes"), ("", "only notes"))
+        for t in ("I thought about it.\nThe answer is 5.", "It is 17:25.", "A thought\nfor you: rest."):
+            self.assertEqual(bt.without_notes(t), (t, ""))
+
+
 if __name__ == "__main__":
     unittest.main()
