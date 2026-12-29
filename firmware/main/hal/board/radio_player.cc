@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <utility>
 #include <vector>
@@ -57,6 +58,9 @@ std::atomic<int64_t> g_speech_armed_at_ms{0};
 std::atomic<SpeechPhase> g_phase{SpeechPhase::NotStarted};  // speech mode: set by the markers in the audio
 std::atomic<bool> g_touched{false};      // the user stopped the player
 std::atomic<bool> g_speech{false};       // true while the player runs in speech mode
+// The last spoken answer, for WifiReport(): weakest signal (dBm, 0 = none yet) and times the buffer ran empty.
+std::atomic<int> g_last_speech_min_rssi{0};
+std::atomic<uint32_t> g_last_speech_underruns{0};
 const char* g_url = RADIO_STREAM_URL;
 std::atomic<bool> g_running{false};
 std::atomic<bool> g_stop{false};
@@ -151,6 +155,8 @@ void ReaderRun()
             vTaskDelay(pdMS_TO_TICKS(1000));
             continue;
         }
+        const std::string wifi = g_speech ? WifiReport() : std::string();
+        if (!wifi.empty()) esp_http_client_set_header(client, "X-Becky-Wifi", wifi.c_str());
         bool got_data_this_time = false;
         if (esp_http_client_open(client, 0) == ESP_OK) {
             esp_http_client_fetch_headers(client);
@@ -277,8 +283,15 @@ void PlayerRun()
             g_phase = SpeechPhase::Answer;  // until a marker says otherwise
             int64_t last_data_ms = NowMs();
             int64_t last_log_ms  = NowMs();
+            int64_t last_rssi_ms = 0;
+            int min_rssi         = 0;
             uint32_t last_rx     = g_rx_bytes;
             while (!g_stop) {
+                if (g_speech && NowMs() - last_rssi_ms >= 1000) {
+                    last_rssi_ms   = NowMs();
+                    const int rssi = WifiRssi();
+                    if (rssi < min_rssi) min_rssi = rssi;
+                }
                 if (NowMs() - last_log_ms >= 5000) {
                     const uint32_t rx = g_rx_bytes;
                     ESP_LOGI(TAG, "5 s: received %u KB (%u KB/s), buffered %u KB, underruns so far %u, rssi %d dBm",
@@ -322,6 +335,10 @@ void PlayerRun()
                     }
                 }
             }
+            if (g_speech && min_rssi < 0) {
+                g_last_speech_underruns = g_underruns.load();
+                g_last_speech_min_rssi  = min_rssi;
+            }
             if (g_speech && !g_stop) {
                 std::vector<int16_t> tail(kCodecRate * kSpeechTailMs / 1000, 0);
                 codec->OutputData(tail);
@@ -354,6 +371,19 @@ void PlayerRun()
 }
 
 }  // namespace
+
+std::string WifiReport()
+{
+    wifi_ap_record_t ap = {};
+    if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK) return {};
+    char out[80];
+    int n = snprintf(out, sizeof(out), "rssi=%d; ch=%u", (int)ap.rssi, (unsigned)ap.primary);
+    const int last_min = g_last_speech_min_rssi;
+    if (last_min < 0 && n > 0 && n < (int)sizeof(out)) {
+        snprintf(out + n, sizeof(out) - n, "; last_min=%d; last_empty=%u", last_min, (unsigned)g_last_speech_underruns.load());
+    }
+    return out;
+}
 
 void RadioPlayerArm()
 {

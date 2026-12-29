@@ -223,6 +223,8 @@ DellBrainResult DellBrainAsk(const DellFacts& facts, const std::string& question
         return res;
     }
     esp_http_client_set_header(client, "Content-Type", "application/json");
+    const std::string wifi = WifiReport();
+    if (!wifi.empty()) esp_http_client_set_header(client, "X-Becky-Wifi", wifi.c_str());
     esp_http_client_set_post_field(client, body.c_str(), body.size());
 
     const esp_err_t err = esp_http_client_perform(client);
@@ -281,6 +283,8 @@ DellBrainResult DellBrainAskAudio(const DellFacts& facts, const std::vector<int1
     esp_http_client_set_header(client, "Content-Type", "application/octet-stream");
     esp_http_client_set_header(client, "X-Becky-Facts", facts_json.c_str());
     esp_http_client_set_header(client, "X-Becky-Rate", rate.c_str());
+    const std::string wifi = WifiReport();
+    if (!wifi.empty()) esp_http_client_set_header(client, "X-Becky-Wifi", wifi.c_str());
     if (!module_enc.empty()) esp_http_client_set_header(client, "X-Becky-Module-Text", module_enc.c_str());
     esp_http_client_set_post_field(client, reinterpret_cast<const char*>(pcm.data()), (int)(pcm.size() * sizeof(int16_t)));
 

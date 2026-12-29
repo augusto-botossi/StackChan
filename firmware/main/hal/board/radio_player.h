@@ -15,6 +15,7 @@
 #pragma once
 
 #include <functional>
+#include <string>
 
 #include "speech_markers.h"
 
@@ -58,6 +59,11 @@ SpeechPhase SpeechPlayerPhase();
 void RadioPlayerStop();
 
 bool RadioPlayerActive();  // radio or speech playing
+
+// The Wi-Fi link for the tower's log, sent as the header X-Becky-Wifi with each question and speech request, e.g.
+// "rssi=-67; ch=6; last_min=-81; last_empty=2": signal now (dBm) and channel; then, once an answer has been played,
+// the weakest signal during the last one and how often its sound buffer ran empty (100 ms each). Empty if unknown.
+std::string WifiReport();
 
 // Plays a short soft two-note chime on the CoreS3 speaker ("the Dell is still thinking"). Returns at once (own task).
 // Does nothing while the radio plays or while a chime is still sounding. Safe from any task; no Application audio service needed.
