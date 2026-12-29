@@ -68,6 +68,14 @@ try:
     import becky_think
 except ImportError:      # thinking on hard questions (--think-hard) is off without becky_think.py
     becky_think = None
+try:
+    import becky_follow
+except ImportError:      # follow-up questions ("What year was that?") are off without becky_follow.py
+    becky_follow = None
+try:
+    import becky_talk
+except ImportError:      # longer conversations (--talk-minutes) are off without becky_talk.py
+    becky_talk = None
 
 # ----------------------------------------------------------------------------
 # Settings
@@ -453,6 +461,45 @@ def split_sentences(text):
     return [p.replace("<D>", ".") for p in re.split(r"(?<=[.!?])\s+", protected) if p.strip()]
 
 
+def clean_spoken(raw, max_sentences=7, max_words=120):
+    """The words of a conversation (becky_talk): no markup, whole sentences only, no speech. The checks of guard_answer
+    for names and numbers would forbid every invented character of a story, so they are not made here."""
+    text = re.sub(r"<think>.*?</think>|</?think>", "", raw or "", flags=re.S | re.I)
+    text = re.sub(r"[*#`_]+", "", _EMOJI.sub("", text))
+    text = re.sub(r"^\s*(?:[-\u2022]|\d+[.)])\s+", "", text, flags=re.M)
+    text = text.replace("\u2019", "'").replace("\u2018", "'").replace("\u201c", '"').replace("\u201d", '"')
+    sentences = split_sentences(re.sub(r"\s+", " ", text).strip())
+    if len(sentences) > 1 and not re.search(r"[.!?\u2026][\"')]?$", sentences[-1]):
+        sentences.pop()
+    out, words = [], 0
+    for one in sentences[:max_sentences]:
+        words += len(one.split())
+        if out and words > max_words:
+            break
+        out.append(one)
+    return " ".join(out)
+
+
+def parse_wifi(value):
+    """X-Becky-Wifi: "rssi=-67; ch=6; last_min=-81; last_empty=2" -> {"rssi": -67, ...}; None without a usable value.
+    From the robot, for the logs only (never for the model): every field is optional, unknown or odd ones are left out."""
+    limits = {"rssi": (-127, 0), "ch": (1, 200), "last_min": (-127, 0), "last_empty": (0, 100000)}
+    out = {}
+    for part in (value or "")[:200].split(";"):
+        name, _, number = part.strip().partition("=")
+        low, high = limits.get(name.strip().lower(), (1, 0))
+        if re.fullmatch(r"-?[0-9]{1,6}", number.strip()) and low <= int(number) <= high:
+            out[name.strip().lower()] = int(number)
+    return out or None
+
+
+def wifi_text(w):
+    """{"rssi": -67, "last_min": -81, ...} -> "signal -67 dBm, channel 6; last answer: weakest -81 dBm, buffer empty 2x"."""
+    now = [t % w[k] for k, t in (("rssi", "signal %d dBm"), ("ch", "channel %d")) if k in w]
+    last = [t % w[k] for k, t in (("last_min", "weakest %d dBm"), ("last_empty", "buffer empty %dx")) if k in w]
+    return "; ".join(([", ".join(now)] if now else []) + (["last answer: " + ", ".join(last)] if last else []))
+
+
 def _shares_stem(word, context):
     """Brazilian / Brazil, German / Germany: a capitalized word that shares a 5-letter start with a context word."""
     if len(word) < 5:
@@ -680,6 +727,11 @@ class Becky:
         self.thinking_job = None         # the speech job of the last hard question
         self.think_next_until = 0.0      # after "What is the question?": what comes next is thought about
         self.think_this = False
+        self.exchanges = []              # the last knowledge questions and answers [(q, a, time)], for follow-ups
+        self.wifi = None                 # parse_wifi() of the last question, for the log
+        self.talk_stop = threading.Event()       # set by the next question: background work on the conversation stops
+        self.talk = None                 # becky_talk.Talk: the conversation so far (--talk-minutes)
+        self.resolved = None             # (as asked, written out in full) of the last follow-up
         self.think_hard = 0              # --think-hard: 0 = never think, -1 = no limit, N = at most N thinking tokens
         self.lang_mode = "en"            # "pt" after "Let's speak Portuguese" (kept in memory: a restart is English)
 
@@ -754,8 +806,9 @@ class Becky:
                 "max_tokens": min(self.THINK_MAX_TOKENS, max(self.think_hard + 600, self.think_hard * 4 // 3 + 8))
                 if self.think_hard > 0 else self.THINK_MAX_TOKENS,
                 "chat_template_kwargs": {"enable_thinking": True},
-                "messages": [{"role": "system", "content": self.think_system(question, lang)},
-                             {"role": "user", "content": question}]}
+                "messages": [{"role": "system", "content": self.think_system(question, lang)}] +
+                            (self.talk.history(self.TALK_THINK) if self.talk is not None and self.talk.chatting() else []) +
+                            [{"role": "user", "content": question}]}
         if self.think_hard > 0:
             body["reasoning_budget_tokens"] = self.think_hard
         text, thought, why, stopped, done = "", "", None, [None], threading.Event()
@@ -828,6 +881,8 @@ class Becky:
         now = self.tasks.now() if self.tasks is not None else None
         when = now.strftime("%A, %d %B %Y, %H:%M") if now is not None else time.strftime("%A, %d %B %Y, %H:%M")
         about = "\n\n" + becky_think.ABOUT if becky_think.about_stackchan(question) else ""
+        if self.talk is not None and self.talk.chatting():
+            about += becky_talk.THINK
         return becky_think.SYSTEM[lang] % when + about
 
     def no_question(self, base, question, lang, t0):
@@ -842,6 +897,203 @@ class Becky:
         self.think_next_until = time.time() + self.THINK_NEXT
         self.write_log(result)
         return result
+
+    def follow_up(self, question, lang):
+        """"What year was that?" -> "What year was Brazil discovered?", from the last questions and answers
+        (becky_follow); None when it does not point back, is about here and now, or the rewrite fails a check."""
+        if becky_follow is None or self.warming:
+            return None
+        keep = self.talk.seconds if self.talk is not None else becky_follow.KEEP_SECONDS
+        before = [e[:2] for e in self.exchanges if time.time() - e[2] <= keep]
+        if not before or not becky_follow.points_back(question, lang):
+            return None
+        # a chat has the whole conversation in front of it; only what may be looked up is worth writing out
+        if self.talk is not None and (becky_talk.tells(question, lang) or becky_talk.asks_to_write(question) or
+                                      (self.talk.chatting() and not becky_talk.starts_as_question(question))):
+            return None
+        if lang == "pt":
+            here = becky_pt.is_sensor(question) or becky_pt.task_route(question)
+        else:
+            here = _sensor_question(question) or (becky_tasks is not None and (
+                becky_tasks.is_news_request(question) or any(rx.search(question) for rx in (
+                    becky_tasks.NEXT_RE, becky_tasks.CAL_RE, becky_tasks.TIME_RE, becky_tasks.DATE_RE, becky_tasks.STATUS_RE))))
+        if here and not becky_follow.about_the_past(question):
+            return None
+        why, full = [], None
+        t1 = time.time()
+        try:
+            with self.model_lock:
+                resp = self._post_chat(becky_follow.messages(before, question, lang), 0, 80, min(self.timeout, 15))
+            full = becky_follow.parse_rewrite((resp.get("message") or {}).get("content", ""), question, before, why)
+            if full and becky_think is not None:
+                full = becky_think.fix_name(full)
+        except Exception as exc:  # noqa - the question then goes on as it was asked
+            why.append("error(%s)" % type(exc).__name__)
+        print("[follow] %r -> %r %s (%d ms)" % (question, full, why or "", (time.time() - t1) * 1000), file=sys.stderr)
+        if full:
+            full = clean_asr(full) if lang == "en" else full
+            self.resolved = (question, full)
+        return full
+
+    # -- longer conversations (becky_talk) -----------------------------------------------------------------
+    TALK_THINK = 4000                    # tokens of conversation that a hard question gets (the thoughts need the rest)
+    TALK_PREDICT = 220                   # tokens for one answer: about 120 words are used
+
+    def new_topic(self, question, t0):
+        """"New topic." -> the conversation is forgotten. -> (result or None, the question that is left)"""
+        hit = becky_talk.new_topic(question) if self.talk is not None else None
+        if not hit:
+            return None, question
+        lang, rest = hit
+        self.talk.clear()
+        self.exchanges = []
+        print("[talk] new topic", file=sys.stderr)
+        if rest:
+            return None, rest
+        result = {"ok": True, "question": question, "lang": lang, "facts": "", "model": None, "skill": "topic",
+                  "answer": becky_talk.NEW_TOPIC[lang], "raw": "", "guard": [],
+                  "ms": {"total": int((time.time() - t0) * 1000)}}
+        self.write_log(result)
+        return result, question
+
+    def talk_first(self, question, lang):
+        """What must not reach the clock, the calendar or the radio status: the person tells something, or asks for
+        something to be written down, or asks what was said."""
+        if self.talk is None or self.warming:
+            return False
+        if becky_talk.tells(question, lang) or becky_talk.asks_to_write(question):
+            return True
+        return self.talk_now(question, lang) and (becky_talk.about_what_was_said(question) or becky_talk.not_the_room(question))
+
+    def talk_now(self, question, lang, full=None):
+        """In the middle of a chat: does this belong to it? Not a complete question about the world."""
+        if self.talk is None or self.warming or not self.talk.chatting():
+            return False
+        if full:
+            return True
+        ex = becky_pt.extract_topic(question) if lang == "pt" else (becky_wiki.extract_topic(question) if becky_wiki else None)
+        return not self.talk.own_words(question, ex[0] if ex else None)
+
+    def talk_note(self, question, lang):
+        """The Wikipedia passage for a question inside a chat, when the rules find a subject in it; else None."""
+        ex = becky_pt.extract_topic(question) if lang == "pt" else (becky_wiki.extract_topic(question) if becky_wiki else None)
+        if not ex:
+            return None
+        for w, wl in (((self.wiki_pt, "pt"), (self.wiki, "en")) if lang == "pt" else ((self.wiki, "en"),)):
+            if w is None:
+                continue
+            try:
+                hit = w.lookup(question, ex=ex)
+            except Exception as exc:
+                print("[wiki] error: %s: %s" % (type(exc).__name__, exc), file=sys.stderr)
+                continue
+            if hit:
+                return dict(hit, lang=wl)
+        return None
+
+    def talk_answer(self, base, question, lang, t0, full=None):
+        """Answered from the whole conversation. full: a follow-up written out, only used to look things up."""
+        result = dict(base, question=question, model=self.model, route="talk")
+        try:
+            hit = self.talk_note(full or question, lang) if self.talk.active() else None
+            note = ""
+            if hit:
+                result["wiki"] = {"title": hit["title"], "topic": hit["topic"], "ms": hit.get("ms", 0), "lang": hit["lang"]}
+                result["facts"] = "From Wikipedia: " + hit["passage"]
+                note = "\n(Wikipedia note, only if it helps: %s)" % hit["passage"]
+            history = self.talk.history()
+            msgs = [{"role": "system", "content": becky_talk.SYSTEM}] + history + \
+                   [{"role": "user", "content": question + note + becky_talk.SUFFIX[lang]}]
+            with self.model_lock:
+                t1 = time.time()
+                resp = self._post_chat(msgs, self.temperature, self.TALK_PREDICT, self.timeout)
+                model_ms = int((time.time() - t1) * 1000)
+            raw = (resp.get("message") or {}).get("content", "")
+            answer = clean_spoken(raw) or (becky_pt.REFUSAL_PT if lang == "pt" else REFUSAL)
+            result.update({"answer": becky_pt.fix_numbers(answer) if lang == "pt" else answer, "raw": raw, "guard": [],
+                           "turns_before": len(history) // 2, "eval_count": resp.get("eval_count"),
+                           "ms": {"model": model_ms, "total": int((time.time() - t0) * 1000)}})
+        except Exception as exc:  # noqa - network error, bad JSON ...
+            result.update({"ok": False, "answer": becky_pt.FALLBACK_ERROR_PT if lang == "pt" else FALLBACK_ERROR, "raw": "",
+                           "guard": [], "error": "%s: %s" % (type(exc).__name__, exc),
+                           "ms": {"total": int((time.time() - t0) * 1000)}})
+        print("[talk] %r -> %r (%d turns before, %s ms)" % (question, result["answer"], result.get("turns_before", 0),
+                                                           result["ms"]["total"]), file=sys.stderr)
+        self.write_log(result)
+        return result
+
+    def talk_kept(self, result):
+        """Called for every finished answer: it becomes part of the conversation, whoever gave it."""
+        if not result.get("ok") or result.get("route") == "think:no_question" or result.get("skill") in ("topic", "language") \
+                or {"cancelled", "timeout"} & set(result.get("guard") or []) or not result.get("answer"):
+            return
+        self.talk.add(result.get("asked") or result["question"], result["answer"], "chat" if result.get("route") == "talk" else "other", result.get("lang") or "en")
+        old = self.talk.to_fold()
+        if old:
+            self.talk_stop = threading.Event()
+            threading.Thread(target=self.talk_fold, args=(old,), daemon=True).start()
+
+    def quiet_request(self, messages, max_tokens, timeout=60):
+        """A request in the background: it stops at once when somebody asks something (self.talk_stop), so that no
+        question ever waits behind it. -> the text, or None when it was stopped."""
+        url = urllib.parse.urlsplit(self.ollama_url if self.ollama_url.endswith("/v1") else self.ollama_url + "/v1")
+        body = dict({"model": self.model, "stream": True, "temperature": 0, "max_tokens": max_tokens, "messages": messages},
+                    **json.loads(json.dumps(self.openai_nothink)))
+        conn, done, text, stop = http.client.HTTPConnection(url.hostname, url.port or 80, timeout=timeout), threading.Event(), "", self.talk_stop
+        conn.connect()
+        sock = conn.sock
+
+        def watch():
+            while not done.wait(0.05):
+                if stop.is_set():
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    return
+        threading.Thread(target=watch, daemon=True).start()
+        resp = None
+        try:
+            conn.request("POST", url.path + "/chat/completions", json.dumps(body).encode("utf-8"), {"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            if resp.status != 200:
+                raise RuntimeError("the model server answered HTTP %d" % resp.status)
+            finished = False
+            for line in resp:
+                line = line.strip()
+                if line.startswith(b"data:") and line != b"data: [DONE]":
+                    choice = (json.loads(line[5:].decode("utf-8")).get("choices") or [{}])[0]
+                    text += (choice.get("delta") or {}).get("content") or ""
+                    finished = finished or bool(choice.get("finish_reason"))
+            return text if finished and not stop.is_set() else None
+        except Exception:
+            if stop.is_set():
+                return None
+            raise
+        finally:
+            done.set()
+            if resp is not None:
+                resp.close()
+            conn.close()
+
+    def talk_fold(self, old):
+        """The oldest turns become a summary, between two answers; then the model reads the shorter conversation once, so
+        that the next answer does not wait for it. A question stops it; it is tried again after the next answer."""
+        summary, t1 = None, time.time()
+        try:
+            summary = self.quiet_request(self.talk.summary_request(old), 320)
+        except Exception as exc:  # noqa
+            print("[talk] no summary: %s: %s" % (type(exc).__name__, exc), file=sys.stderr)
+        summary = re.sub(r"\s+", " ", summary or "").strip()
+        done = self.talk.folded(old, summary)
+        print("[talk] %d old turns -> summary of %d characters%s (%d ms)" % (
+            len(old), len(summary), "" if done else ", not used", (time.time() - t1) * 1000), file=sys.stderr)
+        if done:
+            try:
+                self.quiet_request([{"role": "system", "content": becky_talk.SYSTEM}] + self.talk.history() +
+                                   [{"role": "user", "content": "Hm."}], 1)
+            except Exception:  # noqa
+                pass
 
     def about_answer(self, base, question, lang, t0):
         """A question about StackChan, the robot itself: Wikipedia has no article, so from becky_think.ABOUT; else None."""
@@ -882,7 +1134,10 @@ class Becky:
             if why in ("cancelled", "timeout") or not raw.strip():
                 result.update({"ok": why == "cancelled", "answer": becky_think.FAILED[lang], "guard": [why]})
             else:
-                answer, actions = guard_answer(question, "", raw, open_=True, lang=lang)
+                if self.talk is not None and self.talk.chatting():     # "I don't know what you need it for, but ..." stays whole
+                    answer, actions = clean_spoken(raw) or REFUSAL, []
+                else:
+                    answer, actions = guard_answer(question, "", raw, open_=True, lang=lang)
                 if lang == "pt":
                     answer = becky_pt.REFUSAL_PT if answer == REFUSAL else becky_pt.fix_numbers(answer)
                 result.update({"answer": answer, "raw": raw, "guard": actions})
@@ -988,6 +1243,7 @@ class Becky:
     # -- one question ------------------------------------------------------------
     def ask(self, payload):
         t0 = time.time()
+        self.talk_stop.set()
         question = clean_asr(str(payload.get("question", "")))
         if becky_think is not None:
             question = clean_asr(becky_think.fix_name(question))     # the robot's own name, as the ears wrote it
@@ -999,6 +1255,10 @@ class Becky:
         self.think_this = (time.time() < self.think_next_until and becky_think is not None
                            and becky_think.is_the_question(question))
         self.think_next_until = 0.0
+
+        result, question = self.new_topic(question, t0)          # "New topic.": the conversation so far is forgotten
+        if result is not None:
+            return result
 
         # "Let's speak Portuguese" / "Let's speak English" (Phase 2, 2026-12-17): Becky's answer language
         switch = becky_pt.language_switch(question) if becky_pt is not None else None
@@ -1013,6 +1273,8 @@ class Becky:
 
         # Portuguese (detected from the words, or sent by the device as "lang"): its own path (Phase 1, 2026-12-16)
         lang = payload.get("lang") or (becky_pt.detect_lang(question) if becky_pt is not None else "en")
+        if self.talk is not None and not payload.get("lang"):
+            lang = self.talk.language(question, lang)
         if lang == "pt" and becky_pt is not None:
             return self.ask_pt(question, facts, t0, defer=bool(payload.get("defer")))
 
@@ -1048,14 +1310,21 @@ class Becky:
             return result
         # hard questions (several steps) are worked out with thinking; before the tasks, which would take "My
         # appointment is 3 weeks from today, what date is that?" for a calendar question
-        reason = self.hard_reason(question)
+        full = self.follow_up(question, "en")      # "What year was that?": written out from the last exchange
+        asked = question                           # as it was said: the conversation has the rest
+        reason = self.hard_reason(question) or (self.hard_reason(full) if full else None)
+        if full:
+            question = full
+            base["question"] = full
+        if not reason and self.talk_first(asked, "en"):
+            return self.talk_answer(base, asked, "en", t0, full)
         if reason:
             result = self.hard_answer(base, question, "en", t0, reason, bool(payload.get("defer")))
             if result is not None:
                 return result
 
         # tasks (time, date, calendar, news) are answered by code, without the model
-        if self.tasks is not None:
+        if self.tasks is not None and not full:    # "On what date was Brazil discovered?" is not for the clock
             try:
                 hit = self.tasks.try_answer(question, facts)
             except Exception as exc:
@@ -1135,6 +1404,9 @@ class Becky:
             self.write_log(result)
             return result
 
+        if self.talk_now(asked, "en", full) and not (_sensor_question(question) and becky_talk.about_the_room(question)):
+            return self.talk_answer(base, asked, "en", t0, full)
+
         # general knowledge: the first sentences of the Wikipedia article replace the local sensor facts
         wiki_hit = None
         open_route = self.open_knowledge and is_open_question(question)
@@ -1143,7 +1415,8 @@ class Becky:
                 wiki_hit = self.wiki.lookup(question)
             except Exception as exc:
                 print("[wiki] error: %s: %s" % (type(exc).__name__, exc), file=sys.stderr)
-        if not wiki_hit and self.open_knowledge and not open_route and is_open_fallback(question):
+        if not wiki_hit and self.open_knowledge and not open_route and (
+                is_open_fallback(question) or (full and not _sensor_question(question) and not _local(_open_normalize(question)))):
             open_route = True
         if open_route:
             facts_text = ""
@@ -1151,6 +1424,8 @@ class Becky:
             print("[open] %r -> the model answers from its own knowledge" % question, file=sys.stderr)
         else:
             facts_text = ("From Wikipedia: " + wiki_hit["passage"]) if wiki_hit else build_facts(question, facts)
+            if self.talk is not None and not facts_text and not _sensor_question(question):       # no source knows it: small talk, or about what was said
+                return self.talk_answer(base, asked, "en", t0, full)
             user_message = (question + " " + facts_text).strip()
 
         result = {"ok": True, "question": question, "facts": facts_text, "model": self.model}
@@ -1288,12 +1563,19 @@ class Becky:
         result = self.no_question(base, question, "pt", t0)
         if result is not None:
             return result
-        reason = self.hard_reason(question)      # several steps: worked out with thinking (see ask)
+        full = self.follow_up(question, "pt")    # "Em que ano foi isso?": written out from the last exchange
+        asked = question
+        reason = self.hard_reason(question) or (self.hard_reason(full) if full else None)      # several steps (see ask)
+        if full:
+            question = full
+            base["question"] = full
+        if not reason and self.talk_first(asked, "pt"):
+            return self.talk_answer(base, asked, "pt", t0, full)
         if reason:
             result = self.hard_answer(base, question, "pt", t0, reason, defer)
             if result is not None:
                 return result
-        route = P.task_route(question) if self.tasks is not None else None
+        route = P.task_route(question) if self.tasks is not None and not full else None
         if route:
             skill, offset = route
             try:
@@ -1351,6 +1633,8 @@ class Becky:
 
         ex = P.extract_topic(question)
         sensor = P.is_sensor(question)
+        if self.talk_now(asked, "pt", full) and not sensor:
+            return self.talk_answer(base, asked, "pt", t0, full)
         open_route = bool(self.open_knowledge and P.is_open(question) and not sensor)
         wiki_hit = None
         if not open_route and not sensor and ex and not pq:
@@ -1364,7 +1648,8 @@ class Becky:
                 if wiki_hit:
                     wiki_hit["lang"] = "pt" if w is self.wiki_pt else "en"
                     break
-        if not wiki_hit and not sensor and self.open_knowledge and not pq and (ex or P.is_general(question)):
+        if not wiki_hit and not sensor and self.open_knowledge and not pq and (
+                ex or P.is_general(question) or (full and not P._DEICTIC_PT.search(P.norm(question)))):
             open_route = True
         if open_route:
             facts_text, system = "", OPEN_PROMPT
@@ -1375,6 +1660,8 @@ class Becky:
         else:
             facts_text = P.localize_facts(build_facts(question, facts, topics=P.fact_topics(question) if sensor else []))
             system = None
+            if self.talk is not None and not facts_text and not sensor:
+                return self.talk_answer(base, asked, "pt", t0, full)
             user_message = (question + " " + facts_text).strip() + P.ANSWER_SUFFIX
         result = dict(base, facts=facts_text, model=self.model)
         if open_route:
@@ -1449,9 +1736,20 @@ class Becky:
         return r
 
     def write_log(self, result):
+        if becky_follow is not None:
+            keep = becky_follow.worth_keeping(result)
+            if keep is not None:
+                new = [(result["question"], result["answer"], time.time())]
+                self.exchanges = (self.exchanges + new)[-becky_follow.KEEP_EXCHANGES:] if keep else []
+            if self.resolved and result.get("question") == self.resolved[1]:
+                result["asked"] = self.resolved[0]       # a follow-up as it was asked; "question" is the full one
+        if self.talk is not None:
+            self.talk_kept(result)
         if not self.log_path:
             return
         line = dict(result)
+        if self.wifi:
+            line["wifi"] = self.wifi
         line["time"] = time.strftime("%Y-%m-%d %H:%M:%S")
         with self.log_lock:
             with open(self.log_path, "a", encoding="utf-8") as f:
@@ -1507,6 +1805,13 @@ def make_handler(becky):
                                             "ollama_reachable": becky.ollama_reachable()}))
             else:
                 self._send(404, json.dumps({"error": "use POST /ask or GET /health"}))
+
+        def _wifi(self):
+            """The robot's signal strength (X-Becky-Wifi), written to the log; None from older firmware."""
+            wifi = parse_wifi(self.headers.get("X-Becky-Wifi"))
+            if wifi:
+                print("[wifi] %s: %s" % (self.path.split("?")[0], wifi_text(wifi)), file=sys.stderr)
+            return wifi
 
         def _radio_stream(self):
             """Raw 16 kHz mono 16-bit PCM of the current station, until the device closes the connection."""
@@ -1567,7 +1872,9 @@ def make_handler(becky):
                 self.connection.setsockopt(socket.IPPROTO_TCP, getattr(socket, "TCP_USER_TIMEOUT", 18), 45000)
             except OSError:
                 pass
-            speech.stream(job, self.wfile.write)
+            becky_speech.quick_resend(self.connection)
+            wifi = self._wifi()
+            speech.stream(job, self.wfile.write, note=", " + wifi_text(wifi) if wifi else "")
             self.close_connection = True
 
         def _reply_text(self, result, extra=None):
@@ -1646,7 +1953,7 @@ def make_handler(becky):
                 text, lang = alt, None
             meta = {"heard": text, "raw": heard.get("text"), "lang": lang, "lang_prob": heard.get("lang_prob"),
                     "asr_ms": heard.get("ms"), "model": heard.get("model"), "module_text": module_text,
-                    "facts": facts}   # what the device sent with the question (sensors, GPS)
+                    "wifi": becky.wifi, "facts": facts}   # what the device sent with the question (sensors, GPS)
             print("[ears] %d ms, %s (p=%s): %r%s" % (heard.get("ms", 0), lang, heard.get("lang_prob"), text,
                                                    "   module heard %r" % module_text if module_text else ""),
                   file=sys.stderr)
@@ -1669,6 +1976,7 @@ def make_handler(becky):
 
         def do_POST(self):
             path = self.path.split("?")[0]
+            becky.wifi = self._wifi()
             if path == "/ask_audio":
                 self._ask_audio()
                 return
@@ -1731,6 +2039,11 @@ def main():
                          "(no time limit; default on)")
     ap.add_argument("--think-timeout", type=int, default=0, metavar="SECONDS",
                     help="give up on a hard question after this long; default 0 = never (a touch on the robot stops her)")
+    ap.add_argument("--talk-minutes", type=float, default=0, metavar="MINUTES",
+                    help="longer conversations: what was said is remembered (in memory only) until this many minutes pass "
+                         "without a word, or \"new topic\" / \"novo assunto\" (0 = off)")
+    ap.add_argument("--talk-tokens", type=int, default=6000, metavar="TOKENS",
+                    help="a longer conversation than this has its oldest part summarised (an estimate, 3 characters each)")
     ap.add_argument("--backend", choices=("ollama", "openai"), default="ollama",
                     help="model server API: ollama (/api/chat) or openai (/v1/chat/completions, e.g. llama-server)")
     ap.add_argument("--ollama", default=DEFAULT_OLLAMA)
@@ -1860,6 +2173,12 @@ def main():
                   open_knowledge=not args.no_open, backend=args.backend, wiki_pt=wiki_pt,
                   radio=(becky_radio.Radio(gain=args.radio_gain, **radio_location_args(args))
                          if (becky_radio is not None and not args.no_radio) else None))
+    if args.talk_minutes > 0:
+        if becky_talk is None:
+            print("note: becky_talk.py not found next to the server - no longer conversations")
+        else:
+            becky.talk = becky_talk.Talk(args.talk_minutes, args.talk_tokens)
+            print("Conversations: remembered until %g minutes of silence, in memory only" % args.talk_minutes)
     if args.think_hard:
         if becky_think is None:
             print("note: becky_think.py not found next to the server - no thinking on hard questions")

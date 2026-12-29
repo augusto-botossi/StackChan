@@ -66,6 +66,9 @@ def detect_lang(text):
 _POLITE_PT = re.compile(r"^(?:(?:becky|oi|olá|ola|ei|hey|ok|okay|então|entao|bom|por favor)\s+)*"
                         r"(?:(?:você|voce) (?:sabe|pode me dizer|poderia me dizer)\s+|sabe\s+|me (?:diga|diz|fala|conta)\s+|"
                         r"(?:pode|poderia) me dizer\s+|diga(?:-me)?\s+|(?:eu )?gostaria de saber\s+)?")
+# "E qual é a capital da França?" is the same question without its "E"; "E a Argentina?" is left as it is (2026-12-28)
+_JOIN_PT = re.compile(r"^(?:e|mas|ou)\s+(?=(?:(?:de|em|com|por|para|a|desde|até)\s+)?(?:o que|que|quem|qual|quais|quando|onde|"
+                      r"como|quant[oa]s?|por ?qu[eê]|porqu[eê])\b)")
 _ARTICLE = re.compile(r"^(?:o|a|os|as)\s+")
 _DEICTIC_PT = re.compile(r"\b(aqui|ali|aí|lá|isso|isto|esse|essa|este|esta|meu|minha|meus|minhas|nosso|nossa|você|"
                          r"vocês|hoje|agora|amanhã|ontem|dentro|fora)\b")
@@ -76,7 +79,7 @@ def norm(question):
     q = re.sub(r"[?!.,;:¿¡\"]+", " ", q)
     q = re.sub(r"\s+", " ", q).strip()
     q = re.sub(r"\s+por favor$", "", q)
-    return _POLITE_PT.sub("", q).strip()
+    return _JOIN_PT.sub("", _POLITE_PT.sub("", _JOIN_PT.sub("", q)).strip()).strip()
 
 
 def _place(text):

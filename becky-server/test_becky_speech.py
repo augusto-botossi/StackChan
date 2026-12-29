@@ -254,5 +254,24 @@ class RouteTests(unittest.TestCase):
         self.assertIsNone(headers.get("X-Becky-Speech"))
 
 
+class QuickResend(unittest.TestCase):
+    def test_only_this_connection(self):
+        import socket
+        a, b = socket.socket(), socket.socket()
+        before = b.getsockopt(socket.IPPROTO_TCP, 16)
+        S.quick_resend(a)
+        self.assertEqual(a.getsockopt(socket.IPPROTO_TCP, 16), 1)
+        self.assertEqual(b.getsockopt(socket.IPPROTO_TCP, 16), before)
+        a.close()
+        b.close()
+
+    def test_a_socket_that_cannot_do_it(self):
+        import socket
+        a, b = socket.socketpair()
+        S.quick_resend(a)
+        a.close()
+        b.close()
+
+
 if __name__ == "__main__":
     unittest.main()

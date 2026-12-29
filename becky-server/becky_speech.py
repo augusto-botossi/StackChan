@@ -17,6 +17,7 @@ max_age_s. Standard library only (the server's Python does not need torch); the 
 import json
 import queue
 import re
+import socket
 import struct
 import sys
 import threading
@@ -30,6 +31,18 @@ BYTES_PER_SEC = SAMPLE_RATE * 2
 # Socket send buffer for /speech/stream (bytes; Linux doubles it). It caps how much unacknowledged audio the tower keeps
 # in flight to the device, so a Wi-Fi hiccup cannot pile up more packets than the device has buffers for.
 SEND_BUFFER = 4096
+
+
+def quick_resend(sock):
+    """Try a lost packet again soon (2026-12-29). By itself the kernel doubles the wait after every try (0.3 s, 0.6, 1.2,
+    2.5, 5 ...), so a short Wi-Fi outage became a gap of ten seconds and more in the middle of a sentence. For this ONE
+    connection: the first six tries come evenly spaced, and later waits stay at a second. No system setting is touched.
+    An older kernel without one of the options keeps its own way."""
+    for option, value in ((getattr(socket, "TCP_THIN_LINEAR_TIMEOUTS", 16), 1), (44, 1000)):       # 44 = TCP_RTO_MAX_MS
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, option, value)
+        except OSError:
+            pass
 
 
 def tcp_retransmits():
@@ -279,10 +292,16 @@ class Speech:
         1 = "let me think" starts, 2 = she has said it, 3 = the answer starts. Written whole, on a sample boundary."""
         return struct.pack("<14h", 3, -1, 4, -1, 5, -9, 2, -6, 5, -3, 5, -8, kind, -kind)
 
-    def stream(self, job, write):
+    def stream(self, job, write, note=""):
         """Writes the job's PCM as each sentence becomes ready. Returns the number of audio bytes written.
         If the listener goes away (touch on the device), the rest of the job is cancelled."""
         t_open = time.time()
+        send, stuck = write, [0.0]       # the longest time one piece had to wait for the network
+
+        def write(data):
+            t = time.time()
+            send(data)
+            stuck[0] = max(stuck[0], time.time() - t)
         clock = [t_open, 0]              # the pacing counts from here: a time, and the bytes written until then
         retrans0 = tcp_retransmits()
         sent = 0
@@ -358,7 +377,8 @@ class Speech:
             self.log("job %d: the device stopped listening" % job.id)
         retrans1 = tcp_retransmits()
         self.log("job %d streamed: %.1f s of speech in %.1f s (stream opened %d ms after the answer, paced %.1fx, "
-                 "TCP resends on the tower during it: %s)"
+                 "TCP resends on the tower during it: %s, longest wait for the network %.1f s%s)"
                  % (job.id, sent / float(BYTES_PER_SEC), time.time() - t_open, int((t_open - job.t0) * 1000), self.pace,
-                    (retrans1 - retrans0) if retrans0 is not None and retrans1 is not None else "?"))
+                    (retrans1 - retrans0) if retrans0 is not None and retrans1 is not None else "?",
+                    stuck[0], note))
         return sent

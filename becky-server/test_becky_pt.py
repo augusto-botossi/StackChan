@@ -297,5 +297,20 @@ class QuestionTranslationTests(unittest.TestCase):
         self.assertIsNone(P.parse_question_translation("", "What time is it?"))
 
 
+class LeadingE(unittest.TestCase):
+    def test_same_question_without_the_e(self):
+        for q in ("qual é a teoria por trás da teoria de cordas?", "qual é a capital da França?", "por que o céu é azul?",
+                  "quem é o prefeito de Leipzig?", "quantas pessoas moram em Berlim?", "em que ano caiu o Muro de Berlim?",
+                  "o que é um buraco negro?", "que horas são?"):
+            for lead in ("E ", "Mas ", "Becky, e "):
+                for f in (P.norm, P.is_open, P.is_general, P.extract_topic, P.office_question, P.population_question,
+                          P.task_route, P.is_sensor):
+                    self.assertEqual(f(lead + q), f(q), (f.__name__, lead + q))
+
+    def test_no_question_word_no_change(self):
+        for q in ("e a argentina", "e da argentina", "e ele", "ou não"):
+            self.assertEqual(P.norm(q), q)
+
+
 if __name__ == "__main__":
     unittest.main()

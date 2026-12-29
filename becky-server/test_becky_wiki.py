@@ -185,6 +185,18 @@ class TextTests(unittest.TestCase):
         end = bw._clean_cut_end(text, 0, len("Zorbania is a small country known for her 66"), 10)
         self.assertEqual(text[:end], "Zorbania is a small country")
 
+    def test_a_portuguese_passage_is_not_cut_in_a_date_or_on_a_small_word(self):
+        text = ("Cristóvão Colombo foi um navegador responsável por liderar a frota que alcançou o continente americano em "
+                "12 de outubro de 1492, sob o comando dos Reis Católicos da Espanha")
+        cut = lambda upto: text[:bw._clean_cut_end(text, 0, text.index(upto) + len(upto), 10)]
+        whole = text[:text.index(", sob")]
+        for upto in ("em 12", "em 12 de", "12 de outubro", "outubro de"):
+            self.assertEqual(cut(upto), whole, upto)
+        self.assertTrue(cut("americano em").endswith("continente americano"))
+        self.assertTrue(cut("liderar a frota que").endswith("liderar a frota"))
+        text = "Uma série exibida pela televisão entre 1 de setembro de 2003 e 4 de maio de 2005 em todo o país"
+        self.assertTrue(cut("de 2003 e").endswith("de setembro de 2003"))
+
     def test_when_did_x_die(self):
         self.assertEqual(bw.extract_topic("When did Mozart die?"), ("mozart", "die"))
 
@@ -940,6 +952,14 @@ class PopulationTests(unittest.TestCase):
 
     def test_no_figure_no_hit(self):
         self.assertIsNone(self.wiki().population("wilsdruff"))
+
+class LeadingAnd(unittest.TestCase):
+    def test_same_question_without_the_and(self):
+        for q in ("what is the capital of Australia?", "who discovered Brazil?", "who is the mayor of Leipzig?",
+                  "how many people live in Berlin?", "what is the population of Torgau?"):
+            for f in (bw.extract_topic, bw.office_question, bw.population_question):
+                self.assertEqual(f("And " + q), f(q), (f.__name__, q))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -71,10 +71,14 @@ def superlative_focus(topic):
     return m.group(0).split()[-1] if m else None
 
 
+# "And who is the mayor of Leipzig?" is the same question without its "And" (2026-12-28)
+_JOIN = re.compile(r"^(?:and|but|or)\s+(?=(?:what|what's|who|who's|whom|which|when|where|why|how|tell|can|could|do)\b)")
+
+
 def extract_topic(question):
     """Return (topic, focus) for a general-knowledge question, or None when it is not one."""
     q = re.sub(r"[?!.,;]+", " ", question.lower().replace("’", "'"))
-    q = re.sub(r"\s+", " ", q).strip()
+    q = _JOIN.sub("", re.sub(r"\s+", " ", q).strip())
     q = re.sub(r"^(?:hey |hi |hello |okay |ok |please |becky |can you tell me |could you tell me |do you know )+", "", q)
     for rx, kind in _PATTERNS:
         m = rx.match(q)
@@ -477,7 +481,15 @@ _OPENER = re.compile(r"\s(?:who|whom|whose|which|where|when|while|whereas|althou
 _DANGLING = {"a", "an", "the", "of", "for", "to", "in", "on", "at", "by", "with", "from", "and", "or", "but", "as", "her",
              "his", "its", "their", "our", "my", "your", "who", "which", "that", "than", "is", "was", "were", "are", "be",
              "been", "has", "had", "have", "about", "into", "over", "under", "between", "known", "called", "named", "became",
-             "first", "most", "more", "some", "many", "several", "this", "these", "those", "such", "very", "both"}
+             "first", "most", "more", "some", "many", "several", "this", "these", "those", "such", "very", "both",
+             # Portuguese (2026-12-29: "... alcançou o continente americano em 12 de.")
+             "o", "os", "as", "um", "uma", "uns", "umas", "de", "do", "da", "dos", "das", "em", "no", "na", "nos", "nas",
+             "ao", "aos", "à", "às", "por", "pelo", "pela", "pelos", "pelas", "para", "com", "sem", "sob", "sobre", "entre",
+             "até", "desde", "e", "ou", "mas", "que", "se", "seu", "sua", "seus", "suas", "é", "foi", "era", "são", "foram",
+             "ser", "cujo", "cuja", "cujos", "cujas", "como", "quando", "onde", "mais", "muito", "este", "esta", "esse", "essa"}
+# a Portuguese date is never cut in two: '12 de outubro de 1492', '1º de maio', 'outubro de 1492'
+_DATE_PT = re.compile(r"\b(?:\d{1,2}[º°]? de )?(?:janeiro|fevereiro|março|abril|maio|junho|julho|agosto|setembro|outubro|"
+                      r"novembro|dezembro)(?: de \d{3,4})?\b", re.IGNORECASE)
 
 
 def _clean_cut_end(text, start, end, keep):
@@ -485,6 +497,9 @@ def _clean_cut_end(text, start, end, keep):
     text[start:end] ('... known for her 66 detective novels'), else the word cut with dangling words and bare
     numbers removed from its end ('... known for her 66' -> '... known'). Never cuts before keep (the focus
     word and its number)."""
+    for m in _DATE_PT.finditer(text, start):
+        if m.start() < end < m.end():
+            return m.end()                                       # a few characters over the cap, but the date is whole
     seg = text[start:end]
     floor = max(keep - start, int(len(seg) * 0.45))
     breaks = [m.start() for m in _CLAUSE_BREAK.finditer(seg) if m.start() >= floor]
@@ -500,6 +515,8 @@ def _clean_cut_end(text, start, end, keep):
     words = seg.split(" ")
     while len(words) > 1:
         last = words[-1].strip(" ,;:").lower()
+        if last.isdigit() and _DATE_PT.fullmatch(" ".join(words[-3:]).strip(" ,;:")):
+            break                                                # 'setembro de 2003': the year belongs to the date
         if (last in _DANGLING or re.fullmatch(r"[\d,.]+", last)) and len(" ".join(words[:-1])) >= keep - start:
             words.pop()
         else:
@@ -546,7 +563,7 @@ def office_question(question):
     """'Who is the mayor of Kirchberg?' -> ('mayor', 'kirchberg'); not an office-holder question -> None.
     Only the present tense: 'Who was the first president of ...' is history, not a current holder."""
     q = re.sub(r"[?!.,;]+", " ", (question or "").lower().replace("\u2019", "'"))
-    q = re.sub(r"\s+", " ", q).strip()
+    q = _JOIN.sub("", re.sub(r"\s+", " ", q).strip())
     q = re.sub(r"^(?:(?:hey|hi|hello|okay|ok|please|becky|so|well)\s+)+", "", q)
     q = re.sub(r"^(?:can you tell me|could you tell me|do you know|tell me|i wonder)\s+", "", q)
     m = _OFFICE_Q.match(q)
