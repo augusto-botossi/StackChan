@@ -9,7 +9,8 @@ for u in becky-llm becky-server; do
 done
 if grep -q '^ExecStart=.*polystrata' /etc/systemd/system/becky-llm.service; then echo "         engine: PolyStrata"; else echo "         engine: llama-server"; fi
 if grep -q -- "--think-hard on" /etc/systemd/system/becky-server.service; then echo "         thinks on hard questions: yes (the last two below take some seconds)"; HARD=1; else echo "         thinks on hard questions: no"; HARD=0; fi
-echo "         Portuguese voice: $(curl -s -m 3 http://127.0.0.1:8093/health | jq -r .speaker) (beatriz = Canora, emilia = the old one)"
+echo "         Portuguese voice: $(curl -s -m 3 http://127.0.0.1:8093/health | jq -r .speaker | sed 's/^bf_isabella$/Isabella, the same as in English (bf_isabella)/; s/^beatriz$/Canora (beatriz)/; s/^emilia$/the oldest one (emilia)/')"
+echo "         English voice: $(curl -s -m 3 http://127.0.0.1:8095/health | jq -r .speaker | sed 's/^bf_isabella$/Isabella (bf_isabella)/')"
 if ss -Hltn "sport = :8082" | grep -q '127.0.0.1:8082'; then ok "the model can be reached only from the tower"; else bad "nothing listens on 127.0.0.1:8082"; fi
 while IFS='|' read -r q want; do
   r=$(jq -n --arg q "$q" '{question:$q}' | curl -s -m 300 -w '\n%{time_total}' -H 'Content-Type: application/json' -d @- http://127.0.0.1:8090/ask)

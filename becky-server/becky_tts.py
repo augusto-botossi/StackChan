@@ -2,9 +2,12 @@
 """
 becky_tts.py - Becky's own voice as a small local service (Phase 2, speaking; Portuguese 2026-12-17, English 2026-12-20).
 
+The Portuguese voice since 2026-12-29 is the English one, "bf_isabella" (the user's choice): --engine kokoro --lang pt-br,
+port 8093. Canora stays installed for going back, and its g2p_pt.py turns the Portuguese text into sounds for her too.
+
 Three engines, one service each:
   --engine canora: Canora Portuguese (a Kokoro-82M fine-tune), voice "beatriz", Brazilian Portuguese (the user's choice
-      on 2026-12-25). Runs in the Kokoro venv (ONNX Runtime + scipy, needs the espeak-ng program), port 8093.
+      from 2026-12-25 to 2026-12-29). Runs in the Kokoro venv (ONNX Runtime + scipy, needs the espeak-ng program), port 8093.
   --engine kitsune (default): Kitsune-TTS, voice "emilia", Portuguese (the choice from 2026-12-15 until 2026-12-25, kept
       for going back). Runs in the Kitsune venv, port 8093.
   --engine kokoro: Kokoro-82M through kokoro-onnx, voice "bf_isabella", British English (the user's choice on
@@ -21,6 +24,7 @@ peak limit, and resampled to 16 kHz (the device's player format, same as /radio/
 Run on the tower:
   ~/tts/kitsune/venv/bin/python ~/becky/becky_tts.py                 (service on 127.0.0.1:8093)
   ~/tts/kokoro/venv/bin/python ~/becky/becky_tts.py --engine kokoro --port 8095      (English, bf_isabella)
+  ~/tts/kokoro/venv/bin/python ~/becky/becky_tts.py --engine kokoro --lang pt-br     (Portuguese, bf_isabella, port 8093)
   ~/tts/kokoro/venv/bin/python ~/becky/becky_tts.py --engine canora                  (Portuguese, beatriz, port 8093)
   ~/tts/kitsune/venv/bin/python ~/becky/becky_tts.py --say "Olá, eu sou a Becky." --out /tmp/olá.wav   (one file, no service)
 """
@@ -104,9 +108,12 @@ class Voice:
 
 
 class KokoroVoice:
-    """Kokoro-82M (kokoro-onnx). ONNX Runtime picks its own thread count (the --threads option is for Kitsune)."""
+    """Kokoro-82M (kokoro-onnx). ONNX Runtime picks its own thread count (the --threads option is for Kitsune).
+    lang "pt-br": Brazilian Portuguese with any Kokoro voice. Kokoro's own reading of Portuguese says "R$ 39,90" as
+    "real dólar trinta e nove vírgula noventa"; Canora's g2p_pt.py writes numbers, dates, times and money out first and
+    gives the sounds in the symbols Kokoro was trained with."""
 
-    def __init__(self, home, speaker="bf_isabella", gain=1.0, lang=""):
+    def __init__(self, home, speaker="bf_isabella", gain=1.0, lang="", g2p_home="~/tts/canora"):
         from kokoro_onnx import Kokoro
         t = time.time()
         self.k = Kokoro(os.path.join(home, "kokoro-v1.0.onnx"), os.path.join(home, "voices-v1.0.bin"))
@@ -115,6 +122,13 @@ class KokoroVoice:
         self.lang = lang or ("en-gb" if speaker.startswith("b") else "en-us")   # bf_/bm_ = British, af_/am_ = American
         self.rate = 24000
         self.lock = threading.Lock()     # one sentence at a time
+        self.g2p = None
+        if self.lang.startswith("pt"):
+            g2p_home = os.path.expanduser(g2p_home)
+            if g2p_home not in sys.path:
+                sys.path.insert(0, g2p_home)
+            from g2p_pt import PortugueseG2P
+            self.g2p = PortugueseG2P()
         voices = sorted(self.k.get_voices()) if hasattr(self.k, "get_voices") else []
         if voices and speaker not in voices:
             raise SystemExit("voice %r not in %s" % (speaker, voices))
@@ -128,7 +142,13 @@ class KokoroVoice:
             return b"", 0
         with self.lock:
             t = time.time()
-            a, rate = self.k.create(text, voice=speaker or self.speaker, speed=1.0, lang=self.lang)
+            if self.g2p:
+                sounds = self.g2p(text)[0]
+                if not sounds:
+                    return b"", 0
+                a, rate = self.k.create(sounds, voice=speaker or self.speaker, speed=1.0, lang=self.lang, is_phonemes=True)
+            else:
+                a, rate = self.k.create(text, voice=speaker or self.speaker, speed=1.0, lang=self.lang)
             ms = int((time.time() - t) * 1000)
         return to_pcm16(a, rate, self.gain), ms
 
@@ -207,6 +227,7 @@ def make_handler(voice):
         def do_GET(self):
             if self.path.split("?")[0] == "/health":
                 self._send(200, json.dumps({"ok": True, "engine": type(voice).__name__, "speaker": voice.speaker,
+                                            "lang": getattr(voice, "lang", "pt-br"),
                                             "rate_in": voice.rate,
                                             "rate_out": OUT_RATE, "gain": voice.gain}))
             else:
@@ -258,7 +279,7 @@ def main():
     ap.add_argument("--speaker", default="", help="kitsune: emilia (default), frieren, violet, zerotwo, hiro; "
                                                   "kokoro: bf_isabella (default), af_heart, af_bella, bf_emma, ...; "
                                                   "canora: beatriz")
-    ap.add_argument("--lang", default="", help="kokoro only: en-gb / en-us (default from the voice name)")
+    ap.add_argument("--lang", default="", help="kokoro only: en-gb / en-us (default from the voice name) or pt-br")
     ap.add_argument("--threads", type=int, default=4, help="CPU threads for torch (the voice test used 4)")
     ap.add_argument("--gain", type=float, default=1.0, help="volume factor before the peak limit")
     ap.add_argument("--say", default="", help="make one file and exit (no service)")
@@ -268,7 +289,7 @@ def main():
     home = os.path.expanduser(args.home or "~/tts/" + args.engine)
     if args.engine == "kokoro":
         voice = KokoroVoice(home, args.speaker or "bf_isabella", args.gain, args.lang)
-        pcm, ms = voice.synth("Hello.")  # warm-up (the first call is slower)
+        pcm, ms = voice.synth("Olá." if voice.g2p else "Hello.")  # warm-up (the first call is slower)
     elif args.engine == "canora":
         voice = CanoraVoice(home, args.speaker or "beatriz", args.gain)
         pcm, ms = voice.synth("Olá.")    # warm-up (the first call is slower)
