@@ -17,6 +17,7 @@
 #include <esp_lcd_ili9341.h>
 #include <esp_timer.h>
 #include <algorithm>
+#include <atomic>
 #include <mutex>
 #include "stackchan_camera.h"
 #include "hal_bridge.h"
@@ -26,6 +27,8 @@
 #include <driver/sdspi_host.h>
 #include <sdmmc_cmd.h>
 #include "place_lookup.h"
+#include "power_report.h"
+#include "power_live.h"
 
 #define TAG "M5Stack-StackChan-Board"
 
@@ -101,6 +104,28 @@ public:
     // Power Init
     Pmic(i2c_master_bus_handle_t i2c_bus, uint8_t addr) : Axp2101(i2c_bus, addr)
     {
+        // Read only, and before the first write: why the power chip switched on and off the last time
+        auto r8 = [&](uint8_t reg) -> int {
+            uint8_t v = 0;
+            return TryReadRegs(reg, &v, 1) == ESP_OK ? (int)v : -1;
+        };
+        const int status0 = r8(0x00), status1 = r8(0x01), on_source = r8(0x20), off_source = r8(0x21);
+        PowerReportPowerChip(status0, status1, on_source, off_source);
+
+        // Converters 1 (3.3 V for the ESP32 and nearly everything else) and 3 (3.3 V on the bus) are the ones in use. The chip
+        // must not turn her off for a short dip, see BECKY_IGNORE_SHORT_DIPS. Never aborts: a failure is only reported.
+        int first[6];
+        for (int i = 0; i < 6; i++) first[i] = r8(0x22 + i);
+        const power_log::SwitchOff off = power_log::SetSwitchOffBits(
+            BECKY_IGNORE_SHORT_DIPS, [&](uint8_t& v) { return TryReadRegs(0x23, &v, 1) == ESP_OK; },
+            [&](uint8_t v) {
+                const uint8_t data[2] = {0x23, v};
+                return i2c_master_transmit(i2c_device_, data, sizeof(data), 100) == ESP_OK;
+            });
+        PowerReportRegs(first, off);
+        ESP_LOGI(TAG, "AXP2101 0x23 (switch-off by converter voltage): %02x, now %02x, wanted %02x%s", off.before & 0xff,
+                 off.after & 0xff, off.want & 0xff, off.after >= 0 && off.after == off.want ? "" : " - FAILED");
+
         uint8_t data = ReadReg(0x90);
         data |= 0b10110100;
         WriteReg(0x90, data);
@@ -197,6 +222,22 @@ public:
             d.irq2    = r8(0x4A);
         }
         return d;
+    }
+
+    // Battery and system voltage alone, for the quick measurements on battery.
+    void Volts(int& vbat_mv, int& vsys_mv)
+    {
+        uint8_t b[2];
+        vbat_mv = TryReadRegs(0x34, b, 2) == ESP_OK ? ((b[0] & 0x3F) << 8) | b[1] : -1;
+        vsys_mv = TryReadRegs(0x3A, b, 2) == ESP_OK ? ((b[0] & 0x3F) << 8) | b[1] : -1;
+    }
+
+    // USB power: 1 = there, 0 = not, -1 = not read (register 0x00, bit 5). Unlike TryReadPowerStatus() it does not count a
+    // full battery as external power.
+    int UsbPower()
+    {
+        uint8_t v = 0;
+        return TryReadRegs(0x00, &v, 1) == ESP_OK ? (v >> 5) & 1 : -1;
     }
 
     esp_err_t TryReadPowerStatus(bool& has_external_power, bool& charging, bool& discharging)
@@ -387,6 +428,10 @@ private:
 
 static Pmic* g_pmic_diag = nullptr;  // for StackchanPmicDiag()
 
+// The board's own check, once a second, for StackchanPowerState(); -1 = the last reading failed.
+static std::atomic<int> g_battery_percent{-1};
+static std::atomic<int> g_external_power{-1};
+
 class M5StackCoreS3Board : public WifiBoard {
 private:
     static constexpr int kPowerSaveSleepDelaySeconds  = 300;
@@ -446,6 +491,8 @@ private:
         int battery_level       = 0;
         esp_err_t status_err    = pmic_->TryReadPowerStatus(has_external_power, charging, discharging);
         esp_err_t level_err     = pmic_->TryReadBatteryLevel(battery_level);
+        g_external_power        = status_err == ESP_OK ? (int)has_external_power : -1;
+        g_battery_percent       = level_err == ESP_OK ? battery_level : -1;
 
         {
             std::lock_guard<std::mutex> lock(power_state_mutex_);
@@ -986,6 +1033,25 @@ void hal_bridge::toggle_xiaozhi_chat_state()
         return;
     }
     app.ToggleChatState();
+}
+
+// Battery level (%) and external power (1/0) from the board's last check, -1 = not known. No bus traffic.
+void StackchanPowerState(int* percent, int* external)
+{
+    *percent  = g_battery_percent;
+    *external = g_external_power;
+}
+
+bool StackchanBatteryVolts(int* vbat_mv, int* vsys_mv)
+{
+    if (!g_pmic_diag) return false;
+    g_pmic_diag->Volts(*vbat_mv, *vsys_mv);
+    return true;
+}
+
+int StackchanUsbPower()
+{
+    return g_pmic_diag ? g_pmic_diag->UsbPower() : -1;
 }
 
 // Used by the power log task (dell_brain.cc). Fills the voltages; `raw` adds the PMIC source/IRQ registers.

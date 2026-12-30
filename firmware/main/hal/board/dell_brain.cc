@@ -6,6 +6,9 @@
 #include "place_lookup.h"
 #include "radio_player.h"
 #include "mic_recorder.h"
+#include "link_report.h"
+#include "load_control.h"
+#include "power_report.h"
 #include "ram_report.h"
 
 #include <board.h>
@@ -63,6 +66,7 @@ struct RxBuf {
     std::string speech;  // X-Becky-Speech response header
     std::string heard;   // X-Becky-Heard (percent-encoded)
     std::string heard_lang;
+    std::string got;     // X-Becky-Got: the reports the tower has written down (power_report.h)
 };
 
 esp_err_t OnHttpEvent(esp_http_client_event_t* e)
@@ -89,6 +93,9 @@ esp_err_t OnHttpEvent(esp_http_client_event_t* e)
             if (e->header_key && e->header_value && strcasecmp(e->header_key, "X-Becky-Heard-Lang") == 0) {
                 rx->heard_lang = e->header_value;
             }
+            if (e->header_key && e->header_value && strcasecmp(e->header_key, "X-Becky-Got") == 0) {
+                rx->got = e->header_value;
+            }
             break;
         case HTTP_EVENT_ON_DATA:
             if (!rx->t_first) rx->t_first = esp_timer_get_time();
@@ -102,6 +109,21 @@ esp_err_t OnHttpEvent(esp_http_client_event_t* e)
             break;
     }
     return ESP_OK;
+}
+
+// What the tower should write down about the power, restarts and crashes (power_report.h). Each value is far shorter than the
+// client's send buffer (512 bytes), so that it always fits. True if the power values went along.
+bool SetPowerHeaders(esp_http_client_handle_t client, bool question)
+{
+    const std::string restart = PowerReportRestart();
+    if (!restart.empty()) esp_http_client_set_header(client, "X-Becky-Restart", restart.c_str());
+    const std::string crash = PowerReportCrash();
+    if (!crash.empty()) esp_http_client_set_header(client, "X-Becky-Crash", crash.c_str());
+    const std::string regs = PowerReportRegsText();
+    if (!regs.empty()) esp_http_client_set_header(client, "X-Becky-Regs", regs.c_str());
+    const std::string power = question ? PowerReportQuestion() : std::string();
+    if (!power.empty()) esp_http_client_set_header(client, "X-Becky-Power", power.c_str());
+    return !power.empty();
 }
 
 void AddNum(cJSON* obj, const char* key, double v)
@@ -225,14 +247,20 @@ DellBrainResult DellBrainAsk(const DellFacts& facts, const std::string& question
     esp_http_client_set_header(client, "Content-Type", "application/json");
     const std::string wifi = WifiReport();
     if (!wifi.empty()) esp_http_client_set_header(client, "X-Becky-Wifi", wifi.c_str());
+    const std::string link = LinkReport();
+    if (!link.empty()) esp_http_client_set_header(client, "X-Becky-Link", link.c_str());
+    const bool power_sent = SetPowerHeaders(client, true);
     esp_http_client_set_post_field(client, body.c_str(), body.size());
 
     const esp_err_t err = esp_http_client_perform(client);
     res.http_status     = esp_http_client_get_status_code(client);
     esp_http_client_cleanup(client);
+    if (power_sent && res.http_status > 0) PowerReportQuestionReached();
+    if (!rx.got.empty()) PowerReportGot(rx.got.c_str());
     res.total_ms = (int)((esp_timer_get_time() - t0) / 1000);
     if (rx.t_conn) res.connect_ms = (int)((rx.t_conn - t0) / 1000);
     if (rx.t_sent) res.sent_ms = (int)((rx.t_sent - t0) / 1000);
+    LinkReportQuestionConnected(rx.t_conn ? res.connect_ms : res.total_ms);
     if (rx.t_first) res.first_data_ms = (int)((rx.t_first - t0) / 1000);
     res.action = rx.action;
     res.speech = rx.speech;
@@ -254,7 +282,8 @@ DellBrainResult DellBrainAsk(const DellFacts& facts, const std::string& question
 }
 
 DellBrainResult DellBrainAskAudio(const DellFacts& facts, const std::vector<int16_t>& pcm, int sample_rate,
-                                  const std::string& module_text, std::string& answer, int timeout_ms)
+                                  const std::string& module_text, const std::string& mic_report, std::string& answer,
+                                  int timeout_ms)
 {
     DellBrainResult res;
     answer.clear();
@@ -285,6 +314,10 @@ DellBrainResult DellBrainAskAudio(const DellFacts& facts, const std::vector<int1
     esp_http_client_set_header(client, "X-Becky-Rate", rate.c_str());
     const std::string wifi = WifiReport();
     if (!wifi.empty()) esp_http_client_set_header(client, "X-Becky-Wifi", wifi.c_str());
+    const std::string link = LinkReport();
+    if (!link.empty()) esp_http_client_set_header(client, "X-Becky-Link", link.c_str());
+    const bool power_sent = SetPowerHeaders(client, true);
+    if (!mic_report.empty()) esp_http_client_set_header(client, "X-Becky-Mic", mic_report.c_str());
     if (!module_enc.empty()) esp_http_client_set_header(client, "X-Becky-Module-Text", module_enc.c_str());
     esp_http_client_set_post_field(client, reinterpret_cast<const char*>(pcm.data()), (int)(pcm.size() * sizeof(int16_t)));
 
@@ -297,9 +330,12 @@ DellBrainResult DellBrainAskAudio(const DellFacts& facts, const std::vector<int1
     }
     res.http_status     = esp_http_client_get_status_code(client);
     esp_http_client_cleanup(client);
+    if (power_sent && res.http_status > 0) PowerReportQuestionReached();
+    if (!rx.got.empty()) PowerReportGot(rx.got.c_str());
     res.total_ms = (int)((esp_timer_get_time() - t0) / 1000);
     if (rx.t_conn) res.connect_ms = (int)((rx.t_conn - t0) / 1000);
     if (rx.t_sent) res.sent_ms = (int)((rx.t_sent - t0) / 1000);
+    LinkReportQuestionConnected(rx.t_conn ? res.connect_ms : res.total_ms);
     if (rx.t_first) res.first_data_ms = (int)((rx.t_first - t0) / 1000);
     res.action     = rx.action;
     res.speech     = rx.speech;
@@ -380,6 +416,7 @@ struct Job {
     std::string question;                          // the module's transcript ("" if it heard nothing usable)
     std::shared_ptr<std::vector<int16_t>> audio;   // the CoreS3's recording of the question (mic_recorder), or null
     int audio_rate = 0;
+    std::string mic_report;                        // how the recording began, for the tower's log
 };
 
 std::atomic<int64_t> g_ears_off_until_ms{0};  // /ask_audio said 503/404: text only until then
@@ -443,6 +480,7 @@ void DeliverAnswer(const Job& job, const DellBrainResult& r, const std::string& 
 
 void HandleJob(const Job& job)
 {
+    PowerReportStep(power_log::Step::Sending);
     const int64_t t0 = esp_timer_get_time();
     std::string answer;
     DellBrainResult r;
@@ -456,7 +494,8 @@ void HandleJob(const Job& job)
         bool asked = false;
         // 1. The tower's ears: the recording, with the module's text alongside (Phase 2 hearing).
         if (job.audio && !job.audio->empty() && DellBrainEarsEnabled()) {
-            r = DellBrainAskAudio(facts, *job.audio, job.audio_rate, job.question, answer, DELL_BRAIN_ASK_TIMEOUT_MS);
+            r = DellBrainAskAudio(facts, *job.audio, job.audio_rate, job.question, job.mic_report, answer,
+                                  DELL_BRAIN_ASK_TIMEOUT_MS);
             ESP_LOGI(TAG, "turn %u: /ask_audio %u KB at %d Hz -> http %d in %d ms, heard (%s) \"%s\", module heard \"%s\"",
                      (unsigned)job.turn_id, (unsigned)(job.audio->size() * 2 / 1024), job.audio_rate, r.http_status,
                      r.total_ms, r.heard_lang.c_str(), r.heard.c_str(), job.question.c_str());
@@ -512,6 +551,7 @@ void HandleJob(const Job& job)
 
 void AssistantTask(void*)
 {
+    PowerReportReadCrash();
     // Get Wi-Fi up and the first TCP route warm before the first question (the first call was 170-890 ms slower).
     const int64_t t0 = esp_timer_get_time();
     const bool up    = EnsureWifi(30000);
@@ -520,9 +560,18 @@ void AssistantTask(void*)
     if (up) {
         wifi_ap_record_t ap = {};
         if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) ESP_LOGI(TAG, "RSSI %d dBm", (int)ap.rssi);
-        const bool health = DellBrainHealth();
+        std::string told = PowerReportRestart();
+        bool health      = DellBrainHealth();
         ESP_LOGI(TAG, "assistant: Dell /health %s", health ? "OK" : "not reachable");
+        // More restarts to tell: one with each request. An older server confirms none, then they go with the questions.
+        for (int i = 1; health && i < power_log::kWaiting; i++) {
+            const std::string next = PowerReportRestart();
+            if (next.empty() || next == told) break;
+            told   = next;
+            health = DellBrainHealth();
+        }
     }
+    LinkReportStart();
     g_ready = true;  // from now on questions go to the Dell (until then: on-module LLM)
     int64_t last_probe_ms = esp_timer_get_time() / 1000;
 
@@ -561,9 +610,9 @@ bool DellBrainEarsEnabled()
 bool DellBrainSubmit(uint32_t turn_id, const std::string& question)
 {
     if (!g_ready || g_internal_mode || !g_queue) return false;
-    Job* job = new (std::nothrow) Job{turn_id, question, nullptr, 0};
+    Job* job = new (std::nothrow) Job{turn_id, question, nullptr, 0, {}};
     if (!job) return false;
-    job->audio = MicRecorderTake(job->audio_rate);  // the agent kept the recording of this question (or nothing)
+    job->audio = MicRecorderTake(job->audio_rate, &job->mic_report);  // the agent kept the recording of this question (or nothing)
     if (question.empty() && (!job->audio || job->audio->empty())) {
         delete job;
         return false;
@@ -577,17 +626,22 @@ bool DellBrainSubmit(uint32_t turn_id, const std::string& question)
 
 bool DellBrainHealth(int timeout_ms)
 {
+    RxBuf rx;
     esp_http_client_config_t cfg = {};
     cfg.url                      = DELL_BRAIN_HEALTH_URL;
     cfg.method                   = HTTP_METHOD_GET;
     cfg.timeout_ms               = timeout_ms;
+    cfg.event_handler            = OnHttpEvent;
+    cfg.user_data                = &rx;
     cfg.disable_auto_redirect    = true;
     cfg.keep_alive_enable        = false;
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (!client) return false;
+    SetPowerHeaders(client, false);
     const esp_err_t err = esp_http_client_perform(client);
     const int status    = esp_http_client_get_status_code(client);
     esp_http_client_cleanup(client);
+    if (!rx.got.empty()) PowerReportGot(rx.got.c_str());
     return err == ESP_OK && status == 200;
 }
 
@@ -601,6 +655,8 @@ bool DellBrainEarsEnabled() { return false; }
 
 #if DELL_BRAIN_POWER_LOG
 bool StackchanPmicDiag(int* vbus_mv, int* vbat_mv, int* vsys_mv, int* raw7, bool raw);  // stackchan.cc
+void StackchanPowerState(int* percent, int* external);                                 // stackchan.cc
+int StackchanUsbPower();                                                               // stackchan.cc
 
 // Every 2 s: battery level, charging, and the AXP2101 voltages with the minimum seen in between (sampled every
 // 200 ms, so a short dip at the wake word still shows). A line is printed at once when VBUS < 4.2 V or VSYS < 3.7 V (the PMIC holds VBUS at about 4.4 V on a weak charger: that is normal, not a dip).
@@ -620,6 +676,11 @@ static void PowerLogTask(void*)
             if (vsys >= 0 && vsys < vsys_min) vsys_min = vsys;
             if (vbat >= 0 && vbat < vbat_min) vbat_min = vbat;
         }
+        int percent = -1, external = -1;
+        StackchanPowerState(&percent, &external);
+        PowerReportSample(vbat, vsys, vbus, percent, external);
+        const int usb = StackchanUsbPower();
+        PowerLiveSample(vbat, vsys, percent, usb);
         const int64_t now_ms = esp_timer_get_time() / 1000;
         const bool dip = ok && ((vbus >= 0 && vbus < 4200) || (vsys >= 0 && vsys < 3700));
         if (first || dip || now_ms - last_print_ms >= 2000) {
@@ -648,7 +709,7 @@ static void PowerLogTask(void*)
             next_ram_report_ms = now_ms + 300000;
         }
 #endif
-        vTaskDelay(pdMS_TO_TICKS(200));
+        LoadControlPause(usb, percent);  // 200 ms; on battery it measures the current and keeps the load low
     }
 }
 #endif
@@ -656,6 +717,7 @@ static void PowerLogTask(void*)
 void DellBrainStart()
 {
 #if DELL_BRAIN_POWER_LOG
+    PowerLiveStart();
     xTaskCreate(PowerLogTask, "power_log", 4096, nullptr, 1, nullptr);
 #endif
 #if DELL_BRAIN_ASSISTANT

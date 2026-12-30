@@ -243,9 +243,9 @@ void RamReportWindowStart()
     if (heap_caps_monitor_local_minimum_free_size_start() != ESP_OK) g_window = false;
 }
 
-void RamReportWindowEnd(const char* what)
+int RamReportWindowEnd(const char* what)
 {
-    if (!g_window) return;
+    if (!g_window) return 0;
     const size_t low     = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     const size_t now     = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -253,12 +253,13 @@ void RamReportWindowEnd(const char* what)
     g_window = false;
     ESP_LOGI(TAG, "%s: lowest free internal RAM %u KB (now %u KB, largest free block %u KB)", what,
              (unsigned)(low / 1024), (unsigned)(now / 1024), (unsigned)(largest / 1024));
+    return (int)(low / 1024);
 }
 
 #else  // !RAM_REPORT
 
 void RamReportFull(const char*) {}
 void RamReportWindowStart() {}
-void RamReportWindowEnd(const char*) {}
+int RamReportWindowEnd(const char*) { return 0; }
 
 #endif

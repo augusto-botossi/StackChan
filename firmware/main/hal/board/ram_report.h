@@ -17,4 +17,4 @@
 
 void RamReportFull(const char* when);
 void RamReportWindowStart();
-void RamReportWindowEnd(const char* what);
+int RamReportWindowEnd(const char* what);  // returns the lowest value in KB, 0 if no window was open

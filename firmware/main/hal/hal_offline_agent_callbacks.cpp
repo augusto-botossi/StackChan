@@ -17,6 +17,7 @@
 #include "board/place_lookup.h"
 #include "board/dell_brain.h"
 #include "board/radio_player.h"
+#include "board/power_report.h"
 
 static const std::string_view _tag = "HAL-OfflineAgent";
 
@@ -435,6 +436,7 @@ void Hal::deliverBrainResult(uint32_t turn_id, const std::string& speak_text, bo
 
 void Hal::startOfflineAgent()
 {
+    PowerReportStep(power_log::Step::BeckyStart);
     mclog::tagInfo(_tag, "start offline agent");
 
     auto& motion = GetStackChan().motion();

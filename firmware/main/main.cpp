@@ -10,6 +10,7 @@
 #include <apps/apps.h>
 #include <hal/hal.h>
 #include <hal/hal_toggles.h>
+#include <hal/board/power_report.h>
 
 using namespace mooncake;
 using namespace smooth_ui_toolkit;
@@ -19,6 +20,9 @@ extern "C" void app_main(void)
     // Setup logger
     mclog::set_level(mclog::level_info);
     mclog::set_time_format(mclog::time_format_unix_milliseconds);
+
+    // Why did she restart? Before anything else can go wrong
+    PowerReportBoot();
 
     // HAL init
     GetHAL().armPendingFirmwareGuard();
@@ -54,6 +58,8 @@ extern "C" void app_main(void)
         hal_toggles::register_app_id(hal_toggles::App::Dance, GetMooncake().installApp(std::make_unique<AppDance>()));
         GetMooncake().installApp(std::make_unique<AppSetup>());
 
+        PowerReportStep(power_log::Step::Launcher);
+
         // Main loop
         while (1) {
             GetHAL().feedTheDog();
@@ -80,6 +86,7 @@ extern "C" void app_main(void)
         GetHAL().startOfflineAgent();
     } else {
         // Start xiaozhi, never returns
+        PowerReportStep(power_log::Step::CloudAgent);
         GetHAL().startXiaozhi();
     }
 }

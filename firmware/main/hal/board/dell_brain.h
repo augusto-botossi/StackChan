@@ -102,9 +102,11 @@ void DellBrainStartBootTest();
 // worker later calls GetHAL().deliverBrainResult(turn_id, ...) with the text to speak.
 bool DellBrainSubmit(uint32_t turn_id, const std::string& question);
 
-// Blocking, like DellBrainAsk: POST /ask_audio with mono 16-bit PCM at sample_rate, the facts and the module's text.
+// Blocking, like DellBrainAsk: POST /ask_audio with mono 16-bit PCM at sample_rate, the facts, the module's text and
+// the recorder's report about the start of the recording (MicRecorderTake, may be empty).
 DellBrainResult DellBrainAskAudio(const DellFacts& facts, const std::vector<int16_t>& pcm, int sample_rate,
-                                  const std::string& module_text, std::string& answer, int timeout_ms = 5000);
+                                  const std::string& module_text, const std::string& mic_report, std::string& answer,
+                                  int timeout_ms = 5000);
 
 // True when a recorded question should go to the tower's ears now (DELL_BRAIN_EARS, the worker is up, not in
 // internal-module mode, and the last /ask_audio did not say the ears are off). The agent then also sends questions the

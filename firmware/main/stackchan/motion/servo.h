@@ -5,6 +5,7 @@
  */
 #pragma once
 #include <smooth_ui_toolkit.hpp>
+#include <atomic>
 #include <uitk/short_namespace.hpp>
 #include <cstdint>
 
@@ -123,6 +124,13 @@ public:
      *          continuous motion, but may cause a "snap" if the actual angle differs
      *          significantly from the internal state.
      */
+    // No servo starts a new move (on battery, hal/board/load_control.h). A move that has begun ends as usual, then the servo is
+    // released by itself (auto torque release), so the head does not drop from the middle of a move.
+    static void setHoldStill(bool still)
+    {
+        _hold_still = still;
+    }
+
     void setAutoAngleSyncEnabled(bool enabled)
     {
         _auto_angle_sync_enabled = enabled;
@@ -174,6 +182,8 @@ protected:
     bool _snap_to_target_on_rest      = false;
     bool _auto_torque_release_enabled = true;
     bool _auto_angle_sync_enabled     = true;
+
+    static inline std::atomic<bool> _hold_still{false};
 
     void apply_default_spring_options();
     void update_angle_anim_target(int angle);

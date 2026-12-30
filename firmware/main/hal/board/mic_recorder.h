@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 #ifndef MIC_RECORDER
@@ -31,12 +32,20 @@ void MicRecorderVad(bool speech_active);
 // True if the module's VAD reported speech of at least min_ms since the recording started (or the last reset).
 bool MicRecorderHeardSpeech(int min_ms = 400);
 
-// Forget the speech marks but keep recording (the follow-up window re-arms after "nothing heard").
-void MicRecorderResetMarks();
+// Forget the speech marks but keep recording (the follow-up window re-arms after "nothing heard"). With drop_before, what
+// was recorded so far can no longer become part of a question (it was Becky's own voice).
+void MicRecorderResetMarks(bool drop_before = false);
 
 // Stops recording and keeps the speech stretch as the utterance for MicRecorderTake(). Returns its length in ms
 // (0 = nothing usable kept).
 int MicRecorderFinish();
 
 // Hands over the kept utterance (mono 16-bit PCM) and its sample rate; empty if there is none. Clears it.
-std::shared_ptr<std::vector<int16_t>> MicRecorderTake(int& sample_rate);
+// report (optional) explains the start of the recording to the tower's log (header X-Becky-Mic), all in ms:
+//   vad=4230    from the start of the recording to the VAD's report of speech
+//   pre=1480    kept from before that report (usually 700)
+//   len=3860    the whole kept recording
+//   lost=900    cut off at the start because the question was too long for the buffer (only then)
+//   resets=1    how often "nothing heard" started the search for speech again
+//   since=2100  from the last of these resets to the VAD's report (only if there was one)
+std::shared_ptr<std::vector<int16_t>> MicRecorderTake(int& sample_rate, std::string* report = nullptr);

@@ -325,6 +325,7 @@ idf_component_register(SRCS ${SOURCES}
                         spi_flash
                         console
                         efuse
+                        espcoredump
                         bt
                         fatfs
                         ArduinoJson

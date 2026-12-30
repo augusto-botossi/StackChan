@@ -153,6 +153,7 @@ private:
     Impl* _impl;
 
     State _state = State::Uninitialized;
+    uint32_t _wifi_full_power_at_ms = 0;  // on battery: when the Wi-Fi power saving goes off after the wake word, 0 = nothing due
     StateChangeCallback _state_change_cb;
     SpeechTextCallback _speech_text_cb;
     std::function<void()> _music_start_cb;

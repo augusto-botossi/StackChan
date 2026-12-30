@@ -102,3 +102,11 @@ CONFIG_LWIP_TCP_RECVMBOX_SIZE=12
 
 # ESP-NOW security responder still uses protocomm security version 1.
 CONFIG_ESP_PROTOCOMM_SUPPORT_SECURITY_VERSION_1=y
+
+# A crash leaves a short record in the coredump partition (hal/board/power_report.h): the crashed task and one other, so that
+# it fits 64 KB. No texts in internal RAM, no check at each start (the Dell worker checks it once).
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
+CONFIG_ESP_COREDUMP_MAX_TASKS_NUM=1
+CONFIG_ESP_COREDUMP_LOGS=n
+CONFIG_ESP_COREDUMP_CHECK_BOOT=n
+CONFIG_FREERTOS_TASK_FUNCTION_WRAPPER=n

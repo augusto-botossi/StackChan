@@ -7,11 +7,18 @@
 #include "board/hal_bridge.h"
 #include "drivers/PY32IOExpander_Class/PY32IOExpander_Class.hpp"
 #include <mooncake_log.h>
+#include <algorithm>
 #include <memory>
+#include <mutex>
 
 static const std::string_view _tag = "HAL-IOE";
 
 static std::unique_ptr<m5::PY32IOExpander_Class> _io_expander;
+
+// What the LEDs should show, and the limit on battery (board/load_control.h)
+static std::mutex _rgb_mutex;
+static uint8_t _rgb_wanted[12][3] = {};
+static uint8_t _rgb_limit         = 255;
 
 void Hal::io_expander_init()
 {
@@ -71,7 +78,13 @@ void Hal::setRgbColor(uint8_t index, uint8_t r, uint8_t g, uint8_t b)
     if (!_io_expander) {
         return;
     }
-    _io_expander->setLedColor(index, r, g, b);
+    std::lock_guard<std::mutex> lock(_rgb_mutex);
+    if (index < 12) {
+        _rgb_wanted[index][0] = r;
+        _rgb_wanted[index][1] = g;
+        _rgb_wanted[index][2] = b;
+    }
+    _io_expander->setLedColor(index, std::min(r, _rgb_limit), std::min(g, _rgb_limit), std::min(b, _rgb_limit));
 }
 
 void Hal::refreshRgb()
@@ -80,6 +93,22 @@ void Hal::refreshRgb()
         return;
     }
     _io_expander->refreshLeds();
+}
+
+void Hal::setRgbLimit(uint8_t limit)
+{
+    if (!_io_expander) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(_rgb_mutex);
+        _rgb_limit = limit;
+        for (int i = 0; i < 12; i++) {
+            const uint8_t* c = _rgb_wanted[i];
+            _io_expander->setLedColor(i, std::min(c[0], limit), std::min(c[1], limit), std::min(c[2], limit));
+        }
+    }
+    refreshRgb();
 }
 
 void Hal::showRgbColor(uint8_t r, uint8_t g, uint8_t b)

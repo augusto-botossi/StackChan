@@ -8,6 +8,7 @@
 //
 // Everything here runs in the main task. Its stack is in internal RAM, which flash writes and NVS reads need.
 #include "hal.h"
+#include "board/wifi_power.h"
 #include <mooncake_log.h>
 #include <apps/common/loading_page/loading_page.h>
 #include <cJSON.h>
@@ -18,7 +19,6 @@
 #include <esp_ota_ops.h>
 #include <esp_system.h>
 #include <esp_timer.h>
-#include <esp_wifi.h>
 #include <psa/crypto.h>
 #include <wifi_manager.h>
 #include <algorithm>
@@ -235,22 +235,10 @@ struct UpdateSession {
 // Wi-Fi power saving off while this exists: with it on, the tower had to resend about 19% of a download.
 class WifiFullPower {
 public:
-    WifiFullPower()
-    {
-        _changed = esp_wifi_get_ps(&_previous) == ESP_OK && esp_wifi_set_ps(WIFI_PS_NONE) == ESP_OK;
-    }
-    ~WifiFullPower()
-    {
-        if (_changed) {
-            esp_wifi_set_ps(_previous);
-        }
-    }
+    WifiFullPower() { WifiFullPowerHold(WifiPowerUser::Update); }
+    ~WifiFullPower() { WifiFullPowerRelease(WifiPowerUser::Update); }
     WifiFullPower(const WifiFullPower&)            = delete;
     WifiFullPower& operator=(const WifiFullPower&) = delete;
-
-private:
-    wifi_ps_type_t _previous = WIFI_PS_MIN_MODEM;
-    bool _changed            = false;
 };
 
 enum class OpenResult { Ok, Retry, Fatal };

@@ -9,8 +9,8 @@
  *
  * Speech mode (Phase 2, 2026-12-17): a Portuguese answer comes in Becky's own voice (Kitsune "emilia" on the Dell).
  * The Dell adds the header X-Becky-Speech: pt; dell_brain.cc calls SpeechPlayerArm(); OfflineAgentModule::speakNow()
- * then plays /speech/stream (same PCM format) instead of sending the text to MeloTTS. One request, no reconnects,
- * a short prebuffer; it ends with the stream. Touch stops it like the radio.
+ * then plays /speech/stream (same PCM format) instead of sending the text to MeloTTS. A short
+ * prebuffer; it ends with the stream. If the connection breaks, the rest is asked for once more (2026-12-29). Touch stops it like the radio.
  */
 #pragma once
 

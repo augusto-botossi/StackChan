@@ -4,6 +4,9 @@
 #include "board/mic_recorder.h"
 #include "board/dell_brain.h"
 #include "board/hal_bridge.h"
+#include "board/power_report.h"
+#include "board/load_control.h"
+#include "board/wifi_power.h"
 #include <assets/assets.h>
 
 // A short sound when the Dell has not answered yet, so the silence does not feel like a hang. Quick answers (time,
@@ -141,13 +144,28 @@ void OfflineAgentModule::setState(State newState)
     if (newState == _state) return;
     State old = _state;
     _state = newState;
+    // Wi-Fi power saving stays off from the wake word until she is back to it, instead of off and on with each answer.
+    // On battery it goes off a little after the wake word (update()), not together with the microphone: the recording does not
+    // need the Wi-Fi.
+    _wifi_full_power_at_ms = 0;
+    const int wifi_delay_ms = old == State::Idle && newState == State::Listening ? LoadWifiDelayMs() : 0;
+    if (newState == State::Idle) {
+        WifiFullPowerRelease(WifiPowerUser::Conversation);
+    } else if (wifi_delay_ms > 0) {
+        _wifi_full_power_at_ms = std::max<uint32_t>(1, (uint32_t)(esp_timer_get_time() / 1000) + wifi_delay_ms);
+    } else {
+        WifiFullPowerHold(WifiPowerUser::Conversation);
+    }
     // Becky's own recording of the question (tower's ears): on while she listens. Processing keeps it (handleAsrResult
     // has already kept the utterance with MicRecorderFinish()); any other state drops it.
     if (newState == State::Listening || newState == State::FollowUp) {
         MicRecorderStart();
+        PowerReportStep(power_log::Step::Listening);
     } else if (newState != State::Processing) {
         MicRecorderCancel();
     }
+    if (newState == State::Idle) PowerReportStep(power_log::Step::Ready);
+    if (newState == State::Speaking) PowerReportStep(power_log::Step::Playing);
     if (_state_change_cb) {
         _state_change_cb(old, newState);
     }
@@ -930,6 +948,10 @@ void OfflineAgentModule::update()
 
     static uint32_t last_heartbeat = 0;
     uint32_t now = esp_timer_get_time() / 1000;
+    if (_wifi_full_power_at_ms != 0 && (int32_t)(now - _wifi_full_power_at_ms) >= 0) {
+        _wifi_full_power_at_ms = 0;
+        if (_state != State::Idle) WifiFullPowerHold(WifiPowerUser::Conversation);
+    }
     bool heartbeat_fired = (now - last_heartbeat > 5000);
     if (heartbeat_fired) {
         last_heartbeat = now;
@@ -1309,6 +1331,7 @@ void OfflineAgentModule::handleKwsWake(bool detected)
 {
     if (!detected) return;
     if (_state != State::Idle) return;  // ignore wake events mid-conversation
+    PowerReportStep(power_log::Step::WakeWord);
     mclog::tagInfo(_tag, "Wake word detected");
     _accumulated_asr_text.clear();
     setState(State::Listening);
@@ -1532,7 +1555,7 @@ void OfflineAgentModule::handleAsrResult(const std::string& text, bool finished)
     bool audio_only = module_heard_nothing && !is_echo && DellBrainEarsEnabled() && MicRecorderHeardSpeech();
     bool nothing_said = (module_heard_nothing && !audio_only) || is_echo;
     if (nothing_said) {
-        MicRecorderResetMarks();  // the next utterance starts fresh (the recording itself goes on while listening)
+        MicRecorderResetMarks(is_echo);  // the next utterance starts fresh (the recording itself goes on while listening)
         if (is_echo) {
             mclog::tagInfo(_tag, "Ignoring ASR result that repeats Becky's own last answer (echo): {}", text);
         } else if (is_whisper_hallucination(text)) {

@@ -7,7 +7,18 @@ if(CMAKE_GENERATOR MATCHES "^Ninja")
     set(CMAKE_NINJA_FORCE_RESPONSE_FILE TRUE CACHE INTERNAL "Use Ninja response files")
 endif()
 
-set(PROJECT_VER "1.6.2.9")
+set(PROJECT_VER "1.6.2.15")
+# The way back: idf.py -DBECKY_DIP_UNDO=1 builds the same firmware, but it gives the power chip its switch-off at low converter
+# voltage back (BECKY_IGNORE_SHORT_DIPS in main/hal/board/power_live.h). Older firmware does not touch that setting.
+if(BECKY_DIP_UNDO)
+    set(PROJECT_VER "1.6.2.15.1")
+    add_definitions(-DBECKY_IGNORE_SHORT_DIPS=0)
+endif()
+# Without the low-load mode on battery (main/hal/board/load_control.h): idf.py -DBECKY_NO_LOW_LOAD=1
+if(BECKY_NO_LOW_LOAD)
+    set(PROJECT_VER "${PROJECT_VER}.2")
+    add_definitions(-DBECKY_LOW_LOAD=0)
+endif()
 add_definitions(-DFIRMWARE_VERSION=\"${PROJECT_VER}\")
 
 # Add this line to disable the specific warning
