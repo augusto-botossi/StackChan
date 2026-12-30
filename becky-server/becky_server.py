@@ -26,6 +26,7 @@ There is NO login. Use --host 0.0.0.0 only on your home network and do not
 forward the port on the router.
 """
 import argparse
+import errno
 import http.client
 import json
 import os
@@ -102,7 +103,10 @@ Example: Q: What is the capital of Italy? A: I don't know that.
 Example: Q: The temperature here is 10 degrees. Is that comfortable? A: No, 10 degrees is cold.
 Example: Q: The CO2 level here is 450 ppm. Is the air okay? A: Yes, 450 ppm is good."""
 
-RETRY_NUM_PREDICT = 40     # the retry without the article never needs more
+# The token limits only stop a model that does not stop by itself (2026-12-30: at 45 "... em 12 de outubro de 149" lost the
+# 2 of 1492). The length of an answer comes from the prompt and from guard_answer, which keeps whole sentences.
+NUM_PREDICT = 160
+RETRY_NUM_PREDICT = 160    # the retry without the article
 
 # Famous general-knowledge questions (superlatives, "how many ...", "why ...") are answered by the model itself:
 # on those it is right, and the Wikipedia lead often does not carry the answer. Small places, private people and
@@ -330,7 +334,8 @@ FACT_ORDER = ["town", "coordinates", "temperature", "humidity", "co2", "altitude
 # --- guard settings
 MAX_SENTENCES = 2
 MAX_SENTENCES_SUMMARY = 3
-MAX_WORDS = 35
+MAX_WORDS = 35              # the model's own knowledge; the first sentence is always kept whole
+MAX_WORDS_FACTS = 60        # an answer from facts or Wikipedia: its second sentence may hold what was asked
 # Added to the system prompt only when Wikipedia is switched on (--zim)
 WIKI_PROMPT_ADDENDUM = (
     "\nA fact that starts with From Wikipedia comes from an encyclopedia: answer from it in one short plain sentence "
@@ -459,19 +464,49 @@ _META_COMMENT = re.compile(r"\b(?:the|this|that) (?:text|passage|excerpt|snippet
                            r"given (?:text|information))\b|\bcuts? off\b", re.I)
 
 
+# "Dr. Silva", "St. Petersburg", "Washington Jr. was", "em 44 a.C. por": not the end of a sentence
+_ABBREVIATION = re.compile(r"\b(?:Mr|Mrs|Ms|Dr|Dra|St|Sr|Sra|Prof|Mt|vs|approx|e\.g|i\.e)\.(?=\s)|"
+                           r"\b(?:Jr|etc|[ad]\.\s?C|B\.C|A\.D|U\.S|U\.K)\.(?=\s+[a-z\u00e0-\u00ff])")
+
+
 def split_sentences(text):
     # a single capital letter and a full stop before another capital is an initial (J. J. Thomson), not a sentence end
     protected = re.sub(r"\b([A-Z])\.(?=\s+[A-Z])", r"\1<D>", text.strip())
+    protected = re.sub(r"\b([1-3])\.(?=\s+(?:Bundesliga|Liga|FC|FSV)\b)", r"\1<D>", protected)      # "1. FC K\u00f6ln"
+    protected = _ABBREVIATION.sub(lambda m: m.group(0).replace(".", "<D>"), protected)
     return [p.replace("<D>", ".") for p in re.split(r"(?<=[.!?])\s+", protected) if p.strip()]
 
 
-def clean_spoken(raw, max_sentences=7, max_words=120):
+def finished_part(text):
+    """What can be said of an answer that the token limit cut off: its whole sentences; of a single long sentence the part
+    up to its last comma, semicolon or colon; "" when there is neither. Never half a word or half a number."""
+    text = re.sub(r"\s+", " ", text or "").strip()
+    sentences = split_sentences(text)
+    if not sentences:
+        return ""
+    # "12." may be the start of "12.5": a number at the very end does not count as finished
+    if re.search(r"(?:[!?\u2026]|(?<!\d)\.)[\"')]?$", sentences[-1]):
+        return text
+    if len(sentences) > 1:
+        return " ".join(sentences[:-1])
+    breaks = [m.start() for m in re.finditer(r"[,;:]\s", text) if m.start() >= len(text) * 0.4]
+    return text[:breaks[-1]].rstrip(" ,;:") + "." if breaks else ""
+
+
+def was_cut(resp):
+    """True when the model server stopped the answer at the token limit."""
+    return bool((resp or {}).get("cut"))
+
+
+def clean_spoken(raw, max_sentences=7, max_words=120, cut=False):
     """The words of a conversation (becky_talk): no markup, whole sentences only, no speech. The checks of guard_answer
     for names and numbers would forbid every invented character of a story, so they are not made here."""
     text = re.sub(r"<think>.*?</think>|</?think>", "", raw or "", flags=re.S | re.I)
     text = re.sub(r"[*#`_]+", "", _EMOJI.sub("", text))
     text = re.sub(r"^\s*(?:[-\u2022]|\d+[.)])\s+", "", text, flags=re.M)
     text = text.replace("\u2019", "'").replace("\u2018", "'").replace("\u201c", '"').replace("\u201d", '"')
+    if cut:
+        text = finished_part(text)
     sentences = split_sentences(re.sub(r"\s+", " ", text).strip())
     if len(sentences) > 1 and not re.search(r"[.!?\u2026][\"')]?$", sentences[-1]):
         sentences.pop()
@@ -487,9 +522,13 @@ def clean_spoken(raw, max_sentences=7, max_words=120):
 def parse_wifi(value):
     """X-Becky-Wifi: "rssi=-67; ch=6; last_min=-81; last_empty=2" -> {"rssi": -67, ...}; None without a usable value.
     From the robot, for the logs only (never for the model): every field is optional, unknown or odd ones are left out."""
-    limits = {"rssi": (-127, 0), "ch": (1, 200), "last_min": (-127, 0), "last_empty": (0, 100000)}
+    return _header_numbers(value, {"rssi": (-127, 0), "ch": (1, 200), "last_min": (-127, 0), "last_empty": (0, 100000)})
+
+
+def _header_numbers(value, limits):
+    """"name=number; ..." -> the numbers named in limits and inside them; None without any."""
     out = {}
-    for part in (value or "")[:200].split(";"):
+    for part in (value or "")[:600].split(";"):
         name, _, number = part.strip().partition("=")
         low, high = limits.get(name.strip().lower(), (1, 0))
         if re.fullmatch(r"-?[0-9]{1,6}", number.strip()) and low <= int(number) <= high:
@@ -504,6 +543,392 @@ def wifi_text(w):
     return "; ".join(([", ".join(now)] if now else []) + (["last answer: " + ", ".join(last)] if last else []))
 
 
+def parse_mic(value):
+    """X-Becky-Mic (firmware 1.6.2.10): "vad=4230; pre=1480; len=3860; resets=1; since=2100", how the robot cut the recording,
+    in ms: vad = from the start of the recording to the report of speech, pre = kept from before that report, len = length kept,
+    lost = cut off at the start, too long for the robot's buffer (1.6.2.11), resets = how
+    often "nothing heard" restarted the search, since = from the last restart to the report. Logs only."""
+    return _header_numbers(value, {k: (0, 999999) for k in ("vad", "pre", "len", "lost", "resets", "since")})
+
+
+def mic_text(m):
+    """-> "kept 3860 ms, from 1480 ms before speech was noticed; noticed 4230 ms into the recording; 1 restart(s), the last
+    2100 ms before that". pre >= vad: everything from the first sample was kept, so anything missing was never recorded."""
+    parts = []
+    if "len" in m:
+        parts.append("kept %d ms" % m["len"])
+    if "pre" in m:
+        parts.append("from %d ms before speech was noticed" % m["pre"])
+    if m.get("lost"):
+        parts.append("the first %d ms LOST (question too long)" % m["lost"])
+    out = [", ".join(parts)] if parts else []
+    if "vad" in m:
+        out.append("noticed %d ms into the recording%s" % (
+            m["vad"], " (kept from its very start)" if m.get("pre", -1) >= m["vad"] else ""))
+    if m.get("resets"):
+        out.append("%d restart(s)%s" % (m["resets"], ", the last %d ms before that" % m["since"] if "since" in m else ""))
+    elif "resets" in m:
+        out.append("no restart")
+    return "; ".join(out)
+
+
+def parse_link(value):
+    """X-Becky-Link (firmware 1.6.2.11), to explain gaps in the sound: up = seconds since the robot started; drops = losses of the
+    Wi-Fi connection since then; reason, tries, down (ms), ago (s) = the last of them; stall = longest wait for data in the last
+    spoken answer, at = when it began, off = how much of it was without a connection (all ms), low = lowest free internal RAM
+    then (KB), busy = longest time the robot's download code did not read (ms), ping / pong = echo requests it sent to the router
+    while data was missing and the answers it got, nomem = failed requests for internal RAM; ram, block, psram = free RAM now
+    (KB). Firmware 1.6.2.13: ps = Wi-Fi power saving when that wait began (0 off, 1 on), sw = how long before it the setting had
+    been switched (ms); kick = she joined the Wi-Fi again by herself, this long after the data stopped, ip and got = the address
+    and the first data came this long after that (ms); why = the reason why she did not (NO_RECONNECT); res = times the rest came
+    over a new connection; conn = how long this robot's last question took to connect (ms). Logs only, never for the model."""
+    return _header_numbers(value, {k: (0, 999999) for k in ("up", "drops", "reason", "tries", "down", "ago", "stall", "at", "off",
+                                                            "busy", "ping", "pong", "nomem", "low", "ram", "block", "psram", "ps", "sw", "kick", "ip", "got", "why",
+                                                            "res", "conn")})
+
+
+NO_RECONNECT = {1: "the tower cannot resume this answer", 2: "less than 30 s after the last one", 3: "a firmware update is running",
+                4: "the Wi-Fi was lost and connecting already", 5: "the router answered, so the radio works",
+                6: "this router has never answered a ping", 8: "the last three did not help"}
+
+
+def gap_text(k):
+    """The part about the two changes of firmware 1.6.2.13: was power saving off when the gap began, and what ended it."""
+    out = []
+    if "ps" in k and k.get("stall", 0) >= 1000:
+        out.append("Wi-Fi power saving was %s when it began%s" % (
+            "ON" if k["ps"] else "OFF", ", switched %.1f s before" % (k["sw"] / 1000.0) if "sw" in k else ""))
+    if "kick" in k:
+        text = "she JOINED THE WI-FI AGAIN %.1f s after the data stopped" % (k["kick"] / 1000.0)
+        text += ", address after %.1f s" % (k["ip"] / 1000.0) if "ip" in k else ", no address in time"
+        text += ", sound data after %.1f s: the reconnect ended it" % (k["got"] / 1000.0) if "got" in k else (
+            ", NO data after that: the reconnect did not help")
+        out.append(text)
+    elif k.get("why") in NO_RECONNECT:
+        out.append("no reconnect: %s" % NO_RECONNECT[k["why"]])
+    if k.get("res"):
+        out.append("the rest came over a new connection (%dx)" % k["res"])
+    return "; ".join(out)
+
+
+def link_text(k):
+    """-> "Wi-Fi lost 2x since the start 90 min ago, the last time 35 s ago for 12.4 s (reason 200, 5 failed attempts); last answer:
+    longest wait for data 9.7 s, 1.0 s after the start, 9.1 s of it without Wi-Fi; ..."."""
+    out = []
+    if "drops" in k:
+        since = " since the start %d min ago" % (k["up"] // 60) if "up" in k else ""
+        text = "Wi-Fi lost %dx%s" % (k["drops"], since) if k["drops"] else "Wi-Fi never lost%s" % since
+        if k["drops"] and "ago" in k and "down" in k:
+            text += ", the last time %d s ago for %.1f s (reason %s, %s failed attempts)" % (
+                k["ago"], k["down"] / 1000.0, k.get("reason", "?"), k.get("tries", "?"))
+        out.append(text)
+    if "stall" in k:
+        text = "last answer: longest wait for data %.1f s" % (k["stall"] / 1000.0)
+        if "at" in k:
+            text += ", %.1f s after the start" % (k["at"] / 1000.0)
+        if "off" in k:
+            text += ", %.1f s of it without Wi-Fi" % (k["off"] / 1000.0)
+        if k.get("ping"):
+            text += ", the router answered %s of %d pings" % (k.get("pong", "?"), k["ping"])
+        if "busy" in k:
+            text += ", download code away for up to %d ms" % k["busy"]
+        if "nomem" in k:
+            text += ", RAM requests failed %dx" % k["nomem"]
+        if "low" in k:
+            text += ", lowest RAM %d KB" % k["low"]
+        out.append(text)
+        if gap_text(k):
+            out.append(gap_text(k))
+    if k.get("conn", 0) >= 1000:
+        out.append("the question before took %.1f s to connect" % (k["conn"] / 1000.0))
+    if "ram" in k:
+        out.append("RAM free %d KB%s" % (k["ram"], ", ".join([""] + [t % k[n] for n, t in (
+            ("block", "largest block %d KB"), ("psram", "external %d KB")) if n in k])))
+    return "; ".join(out)
+
+
+_HEX2, _HEX8, _NUMBER, _SIGNED = r"[0-9a-f]{2}", r"[0-9a-f]{8}", r"[0-9]{1,10}", r"-?[0-9]{1,10}"
+_VOLTS = ("bat", "sys", "bus")
+RESTART_FIELDS = dict({"reset": _NUMBER, "on": _HEX2, "off": _HEX2, "status": r"[0-9a-f]{4}", "dropped": _NUMBER,
+                       "run": r"unknown|[0-9]{1,10}", "up": _NUMBER, "step": r"[a-z_]{1,20}", "for": _NUMBER, "percent": _NUMBER,
+                       "ext": r"[01]"}, **{k: _NUMBER for v in _VOLTS for k in (v, "end" + v)})
+CRASH_FIELDS = {"task": r"[A-Za-z0-9_.-]{1,16}", "pc": _HEX8, "cause": _NUMBER, "addr": _HEX8, "app": r"[0-9a-f]{4,16}", "bad": r"1",
+                "trace": _HEX8 + "(?:," + _HEX8 + "){0,7}"}
+RESET_REASONS = {1: "power on", 2: "external reset", 3: "ordinary restart by the software", 4: "CRASH (panic)",
+                 5: "CRASH (interrupt watchdog)", 6: "CRASH (task watchdog)", 7: "CRASH (other watchdog)", 8: "woke from deep sleep",
+                 9: "BROWNOUT (voltage too low)", 11: "USB", 12: "JTAG", 14: "POWER GLITCH", 15: "CRASH (CPU lock-up)"}
+# AXP2101 registers 0x20 and 0x21, bits from 0 up (names from XPowersLib)
+POWER_ON = ("power pin (button)", "IRQ pin", "USB power plugged in", "battery charged enough", "battery inserted", "EN pin")
+POWER_OFF = ("power pin (button)", "software", "EN pin", "system voltage too low", "USB voltage too high", "converter voltage too low",
+             "converter voltage too high", "too hot")
+
+
+def _header_fields(value, fields):
+    """"name=value; ..." -> the values that match their pattern in full; None if the header is too long, has odd characters or
+    holds nothing known. Strict, because the text goes to the journal."""
+    if not value or not re.fullmatch(r"[A-Za-z0-9_.,;= -]{1,400}", value):
+        return None
+    out = {}
+    for part in value.split(";"):
+        name, _, text = part.strip().partition("=")
+        if name in fields and re.fullmatch(fields[name], text):
+            out[name] = int(text) if fields[name] in (_NUMBER, _SIGNED) else text
+    return out or None
+
+
+def parse_power(value):
+    """X-Becky-Power (firmware 1.6.2.12), with each question: bat, sys, bus = battery, system and USB voltage now (mV), percent,
+    ext = 1 on external power; lowbat, lowsys, lowbus = the lowest since the question before. Logs only, never for the model."""
+    return _header_numbers(value, dict({"percent": (0, 100), "ext": (0, 1)},
+                                       **{k: (0, 20000) for v in _VOLTS for k in (v, "low" + v)}))
+
+
+def _volts_text(p, prefix=""):
+    return ", ".join("%s %d mV" % (name, p[prefix + v]) for v, name in zip(_VOLTS, ("battery", "system", "USB")) if prefix + v in p)
+
+
+def _supply_text(p):
+    return ", ".join((["battery at %d %%" % p["percent"]] if "percent" in p else []) +
+                     ([("on battery", "external power")[int(p["ext"])]] if "ext" in p else []))
+
+
+def power_text(p):
+    """-> "battery 3912 mV, system 3780 mV, USB 4980 mV; battery at 83 %, external power; lowest since the last question: ..."."""
+    low = _volts_text(p, "low")
+    return "; ".join(t for t in (_volts_text(p), _supply_text(p), "lowest since the last question: " + low if low else "") if t)
+
+
+def parse_restart(value):
+    """X-Becky-Restart (firmware 1.6.2.12), once for each restart, see power_report.h in the firmware. Logs only."""
+    r = _header_fields(value, RESTART_FIELDS)
+    return r if r and "reset" in r else None
+
+
+def restart_text(r):
+    """-> "RESTARTED: BROWNOUT (voltage too low) (9); the run before (no. 12) lasted at least 90 min 0 s, last step mic_begin,
+    120 ms before the last sign of life; ..."."""
+    def bits(text, names):
+        n = int(text, 16)
+        known = [name for i, name in enumerate(names) if n >> i & 1]
+        return "%s (0x%s)" % (" + ".join(known) or ("none given" if not n else "unknown"), text)
+    out = ["RESTARTED: %s (%d)" % (RESET_REASONS.get(r["reset"], "unknown reason"), r["reset"])]
+    if r.get("run", "unknown") == "unknown":
+        out.append("the run before is unknown (its memory was lost, as after a power loss)")
+    else:
+        text = "the run before (no. %s)" % r["run"]
+        if "up" in r:
+            text += " lasted at least %d min %d s" % divmod(r["up"], 60)
+        if "step" in r:
+            text += ", last step %s" % r["step"]
+            if "for" in r:
+                text += ", %d ms before the last sign of life" % r["for"]
+        out.append(text)
+        for t in (_supply_text(r), "lowest " + _volts_text(r) if _volts_text(r) else "",
+                  "in its last 5 s " + _volts_text(r, "end") if _volts_text(r, "end") else ""):
+            if t:
+                out.append(t)
+        if not _volts_text(r):
+            out.append("no voltages measured")
+    chip = ["%s by %s" % (k, bits(r[k], names)) for k, names in (("on", POWER_ON), ("off", POWER_OFF)) if k in r]
+    if chip:
+        out.append("the power chip itself last switched %s" % ", ".join(chip) +
+                   (", status 0x%s" % r["status"] if "status" in r else ""))
+    if r.get("dropped"):
+        out.append("%d restart(s) before this one not reported" % r["dropped"])
+    return "; ".join(out)
+
+
+def parse_crash(value):
+    """X-Becky-Crash (firmware 1.6.2.12), once, from the core dump in the robot's flash. Logs only."""
+    c = _header_fields(value, CRASH_FIELDS)
+    return c if c and "pc" in c else None
+
+
+def crash_text(c):
+    """-> "CRASHED in task mic_rec at 0x4200abcd, cause 28, address 0x00000000, build 55289f342; trace 0x... 0x..."."""
+    text = "CRASHED in task %s at 0x%s" % (c.get("task", "?"), c["pc"])
+    text += "".join(t % c[k] for k, t in (("cause", ", cause %d"), ("addr", ", address 0x%s"), ("app", ", build %s")) if k in c)
+    if "trace" in c:
+        text += "; trace%s %s" % (" (damaged)" if "bad" in c else "", " ".join("0x" + a for a in c["trace"].split(",")))
+    return text
+
+
+LIVE_FIELDS = dict({"seq": _NUMBER, "up": _NUMBER, "why": r"time|battery|wake", "step": r"[a-z_]{1,20}", "percent": _NUMBER},
+                   **{k: _NUMBER for v in ("bat", "sys", "base") for k in (v, "low" + v)}, ma=_SIGNED, hima=_SIGNED, low=r"1")
+LIVE_WHY = {"battery": "NOW ON BATTERY; ", "wake": "WAKE WORD; "}
+
+
+def parse_live(value):
+    """X-Becky-Live (firmware 1.6.2.14), GET /power while the robot runs on its battery: see power_live.h in the firmware.
+    Logs only: after a power loss the last of these lines is all that is left. None if a value makes no sense.
+    Firmware 1.6.2.15: also base, lowbase (voltage at the battery in the base, mV), ma, hima (current now, highest; negative =
+    charging) and low=1 (low-load mode), see load_test.h."""
+    p = _header_fields(value, LIVE_FIELDS)
+    if not p or "seq" not in p or not ("bat" in p or "sys" in p):
+        return None
+    return p if p.get("percent", 0) <= 100 and all(p.get(k, 0) <= 20000 for k in ("bat", "sys", "lowbat", "lowsys")) and \
+        all(p.get(k, 0) <= 40000 for k in ("base", "lowbase")) and all(abs(p.get(k, 0)) <= 10000 for k in ("ma", "hima")) else None
+
+
+def live_text(p):
+    """-> "on battery no. 12: WAKE WORD; battery 3912 mV, system 3780 mV; battery at 83 %; lowest since the report before:
+    battery 3801 mV, system 3650 mV; step wake_word, 5 min 40 s after the start"."""
+    def values(low, ma):
+        out = [_volts_text(p, low)] if _volts_text(p, low) else []
+        if low + "base" in p:
+            out.append("in the base %d mV" % p[low + "base"])
+        if ma in p:
+            out.append("current %s%d mA%s" % ("up to " if low else "", p[ma], " (charging)" if p[ma] < 0 else ""))
+        return ", ".join(out)
+    low = values("low", "hima")
+    out = [LIVE_WHY.get(p.get("why"), "") + values("", "ma")]
+    if "percent" in p:
+        out.append("battery at %d %%" % p["percent"])
+    if low:
+        out.append("lowest since the report before: " + low)
+    if "low" in p:
+        out.append("low-load mode")
+    end = (["step %s" % p["step"]] if "step" in p else []) + (["%d min %d s after the start" % divmod(p["up"], 60)] if "up" in p else [])
+    if end:
+        out.append(", ".join(end))
+    return "on battery no. %d: %s" % (p["seq"], "; ".join(out))
+
+
+LOAD_FIELDS = dict({"test": _NUMBER, "stage": r"usual|still|leds|dim|again|aborted", "why": r"wake|touch|cable|low", "n": _NUMBER,
+                    "vii": _NUMBER}, **{k: _SIGNED for k in ("ma", "hima", "base", "bat", "sys", "lowsys", "vib", "vih")})
+LOAD_STAGES = {"usual": "as usual", "still": "head still, servos released", "leds": "LEDs off too", "dim": "screen dimmed too",
+               "again": "as usual again"}
+LOAD_WHY = {"wake": "the wake word came", "touch": "she was touched or moved", "cable": "a cable was plugged in", "low": "the voltage was too low"}
+# Estimates, not from a datasheet: ohms above which a part counts as doubtful, and as bad.
+CELL_OHM, CABLE_OHM = (0.30, 0.60), (0.10, 0.25)
+
+
+def parse_load(value):
+    """X-Becky-Load (firmware 1.6.2.15), one stage of the load comparison on battery: load_test.h in the firmware. Logs only."""
+    p = _header_fields(value, LOAD_FIELDS)
+    if not p or "test" not in p or "stage" not in p:
+        return None
+    if p["stage"] != "aborted" and p.get("n") and not all(k in p for k in ("ma", "hima", "base", "bat", "vii", "vib", "vih")):
+        return None
+    return p
+
+
+def load_text(p):
+    """One line for one stage."""
+    head = "load comparison no. %d, " % p["test"]
+    if p["stage"] == "aborted":
+        return head + "broken off: " + LOAD_WHY.get(p.get("why"), "no reason given")
+    head += LOAD_STAGES[p["stage"]] + ": "
+    if not p.get("n"):
+        return head + "nothing measured (no answer from the current meter)"
+    text = head + "mean current %d mA (highest %d mA), battery in the base %d mV, at the head %d mV" % (p["ma"], p["hima"], p["base"], p["bat"])
+    if "sys" in p:
+        text += ", system %d mV%s" % (p["sys"], " (lowest %d mV)" % p["lowsys"] if "lowsys" in p else "")
+    return text + "; %d samples" % p["n"]
+
+
+class LoadComparison:
+    """Collects the stages and works out what they say. The servos take their current in the base, so a move of the head shows the
+    resistance of the cell with its protection and plug; only the step of the screen shows the cable between base and head."""
+    def __init__(self):
+        self.test, self.stages, self.lock = None, {}, threading.Lock()
+
+    def add(self, p):
+        """-> the lines for the journal."""
+        with self.lock:
+            if p["test"] != self.test or p["stage"] == "usual":
+                self.test, self.stages = p["test"], {}
+            if p["stage"] in self.stages:
+                return []                                    # sent twice: the first answer was lost
+            if p["stage"] != "aborted" and p.get("n"):
+                self.stages[p["stage"]] = p
+            lines = [load_text(p)]
+            if p["stage"] in ("again", "aborted") and self.stages:
+                lines.append("load comparison no. %d, RESULT: %s" % (self.test, load_result(self.stages)))
+                self.stages = {}
+            return lines
+
+
+def load_result(stages):
+    """What the stages (name -> parse_load()) say. Resistances in ohm; where the current changed too little, that is said."""
+    out = []
+    order = ("usual", "still", "leds", "dim")
+    for before, after in zip(order, order[1:]):
+        if before in stages and after in stages:
+            out.append("%s saves %d mA" % ({"still": "a still head", "leds": "LEDs off", "dim": "a dimmed screen"}[after],
+                                           stages[before]["ma"] - stages[after]["ma"]))
+    if "usual" in stages and "again" in stages:
+        out.append("in the meantime the battery fell by %d mV by itself" % (stages["usual"]["base"] - stages["again"]["base"]))
+
+    def grade(ohm, limits, good, doubtful, bad):
+        return good if ohm < limits[0] else doubtful if ohm < limits[1] else bad
+    # inside each stage: the slow fall of the voltage hardly counts there
+    total = sum(p["n"] for p in stages.values())
+    vii = sum(p["n"] * p["vii"] for p in stages.values()) / total
+    if vii >= 20 ** 2:
+        ohm = -sum(p["n"] * p["vib"] for p in stages.values()) / total / vii
+        out.append("resistance of the cell with protection and plug about %.2f ohm: %s" % (
+            ohm, grade(ohm, CELL_OHM, "normal", "doubtful", "weak cell or bad contact in the base")))
+    else:
+        out.append("resistance of the cell unknown (the current changed too little)")
+    drop = stages["leds"]["ma"] - stages["dim"]["ma"] if "leds" in stages and "dim" in stages else 0
+    if drop >= 20:
+        ohm = ((stages["leds"]["base"] - stages["leds"]["bat"]) - (stages["dim"]["base"] - stages["dim"]["bat"])) / drop
+        out.append("cable between base and head very roughly %.2f ohm: %s" % (
+            ohm, grade(ohm, CABLE_OHM, "normal", "doubtful", "bad contact or cable")))
+    else:
+        out.append("cable between base and head unknown (the screen changed the current too little)")
+    return "; ".join(out) + " (the limits are estimates)"
+
+
+class LineLimit:
+    """At most so many lines at once and per second, whoever sends: the robot itself needs one in 2 s."""
+    def __init__(self, burst=5, per_second=1.0, clock=time.monotonic):
+        self.burst, self.per_second, self.clock = burst, per_second, clock
+        self.left, self.at, self.lost, self.lock = float(burst), clock(), 0, threading.Lock()
+
+    def take(self):
+        """None = no line now; otherwise the number of lines left out since the last one."""
+        with self.lock:
+            now = self.clock()
+            self.left = min(self.burst, self.left + (now - self.at) * self.per_second)
+            self.at = now
+            if self.left < 1:
+                self.lost += 1
+                return None
+            self.left -= 1
+            lost, self.lost = self.lost, 0
+            return lost
+
+
+REGS_FIELDS = {k: _HEX2 for k in ("r22", "r23", "r24", "r25", "r26", "r27", "now", "want")}
+
+
+def parse_regs(value):
+    """X-Becky-Regs (firmware 1.6.2.14), once per start: the power chip's switch-off settings. Logs only."""
+    return _header_fields(value, REGS_FIELDS)
+
+
+def regs_text(r):
+    """Registers of the AXP2101, meanings from its datasheet V1.0 (0x24: 2.6 V + 0.1 V per step)."""
+    out = []
+    if "r23" not in r:
+        out.append("the switch-off at low converter voltage could NOT be read, nothing was changed")
+    else:
+        def low_off(text):
+            bits = int(text, 16) & 0x1f
+            return "ON" if bits == 0x1f else "OFF" if not bits else "partly on"
+        out.append("switch-off at low converter voltage: was %s (0x%s)" % (low_off(r["r23"]), r["r23"]) +
+                   (", now %s (0x%s)" % (low_off(r["now"]), r["now"]) if "now" in r else ", not read again") +
+                   (", CHANGE FAILED, wanted 0x%s" % r["want"] if "want" in r and r.get("now") != r["want"] else ""))
+    if "r24" in r:
+        out.append("switches off when the system voltage falls below %.1f V (0x24 = 0x%s)" % (2.6 + (int(r["r24"], 16) & 7) / 10.0, r["r24"]))
+    rest = ["0x%s = 0x%s" % (k[1:], r[k]) for k in ("r22", "r25", "r26", "r27") if k in r]
+    if rest:
+        out.append(", ".join(rest))
+    return "power chip settings at this start: " + "; ".join(out)
+
+
 def _shares_stem(word, context):
     """Brazilian / Brazil, German / Germany: a capitalized word that shares a 5-letter start with a context word."""
     if len(word) < 5:
@@ -512,13 +937,14 @@ def _shares_stem(word, context):
     return any(cw.startswith(stem) for cw in re.findall(r"[a-z]+", context))
 
 
-def guard_answer(question, facts_text, raw, wiki=False, open_=False, lang="en"):
+def guard_answer(question, facts_text, raw, wiki=False, open_=False, lang="en", cut=False):
     """Clean the model's answer. Returns (final_answer, list_of_actions).
     wiki=True (the facts are a Wikipedia passage): numbers may differ in thousands commas, and a name
     that shares a stem with a word of the passage (Brazilian/Brazil) is accepted.
     lang="pt": "Não sei" is a refusal (returned as REFUSAL; the caller says "Não sei."), numbers are compared by their
     digits only (2.995,3 = 2,995.3) and names without accents and by a 4-letter stem (Camberra / Canberra no, but
-    Austrália / Australia yes)."""
+    Austrália / Australia yes).
+    cut=True: the token limit stopped the model, so the unfinished end is left out (finished_part)."""
     actions = []
     pt = lang == "pt"
 
@@ -544,6 +970,11 @@ def guard_answer(question, facts_text, raw, wiki=False, open_=False, lang="en"):
     text = (text.replace("\u2019", "'").replace("\u2018", "'")
                 .replace("\u201c", '"').replace("\u201d", '"'))
     text = re.sub(r"\s+", " ", text).strip()
+    if cut:
+        new = finished_part(text)
+        if new != text:
+            actions.append("token_limit")
+        text = new
 
     if not text:
         return REFUSAL, actions + ["empty_answer"]
@@ -605,23 +1036,18 @@ def guard_answer(question, facts_text, raw, wiki=False, open_=False, lang="en"):
     if open_ and len(sentences) > 1 and not re.search(r"[.!?][\"')]?$", text):
         text = " ".join(sentences[:-1])             # the model ran out of tokens in the middle of a sentence
         actions.append("dropped_unfinished_sentence")
-    words = text.split()
-    if len(words) > MAX_WORDS:
-        if open_:                                    # keep whole sentences that fit; else cut the first one
-            kept, count = [], 0
-            for sent in split_sentences(text):
-                n = len(sent.split())
-                if count + n > MAX_WORDS:
-                    break
-                kept.append(sent)
-                count += n
-            if kept:
-                text = " ".join(kept)
-                actions.append("kept_whole_sentences")
-                return text, actions
-        text = " ".join(words[:MAX_WORDS]).rstrip(",;:") + "."
-        actions.append("cut_to_%d_words" % MAX_WORDS)
-
+    # whole sentences that fit, and always the first one: a sentence is never cut in the middle
+    sentences = split_sentences(text)
+    room = MAX_WORDS if open_ else MAX_WORDS_FACTS
+    kept, count = [], 0
+    for sent in sentences:
+        count += len(sent.split())
+        if kept and count > room:
+            break
+        kept.append(sent)
+    if len(kept) < len(sentences):
+        text = " ".join(kept)
+        actions.append("kept_whole_sentences")
     return text, actions
 
 
@@ -704,7 +1130,7 @@ def radio_rescue(heard, module_text):
 
 
 class Becky:
-    def __init__(self, model, ollama_url, system_prompt, temperature=0.0, num_predict=45,
+    def __init__(self, model, ollama_url, system_prompt, temperature=0.0, num_predict=NUM_PREDICT,
                  timeout=30, think=None, log_path=None, tasks=None, radio=None, wiki=None, open_knowledge=False,
                  backend="ollama", wiki_pt=None):
         self.model = model
@@ -733,6 +1159,9 @@ class Becky:
         self.think_this = False
         self.exchanges = []              # the last knowledge questions and answers [(q, a, time)], for follow-ups
         self.wifi = None                 # parse_wifi() of the last question, for the log
+        self.mic = None                  # parse_mic() of the last question, for the log
+        self.link = None                 # parse_link() of the last question, for the log
+        self.power = None                # parse_power() of the last question, for the log
         self.talk_stop = threading.Event()       # set by the next question: background work on the conversation stops
         self.talk = None                 # becky_talk.Talk: the conversation so far (--talk-minutes)
         self.resolved = None             # (as asked, written out in full) of the last follow-up
@@ -758,8 +1187,10 @@ class Becky:
                                          headers={"Content-Type": "application/json"}, method="POST")
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-            content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
-            return {"message": {"content": content}, "eval_count": (data.get("usage") or {}).get("completion_tokens")}
+            choice = (data.get("choices") or [{}])[0]
+            return {"message": {"content": (choice.get("message") or {}).get("content") or ""},
+                    "eval_count": (data.get("usage") or {}).get("completion_tokens"),
+                    "cut": choice.get("finish_reason") == "length"}
         body = {
             "model": self.model,
             "stream": False,
@@ -776,7 +1207,9 @@ class Becky:
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            data = json.loads(resp.read().decode("utf-8"))
+        data["cut"] = data.get("done_reason") == "length"
+        return data
 
     def call_model(self, user_message, timeout=None, system=None, num_predict=None):
         messages = [
@@ -881,12 +1314,13 @@ class Becky:
         return text, thought, why
 
     def answer_from_notes(self, question, lang, thought):
-        """She was stuck repeating herself: the answer from what she had worked out until then, without thinking."""
+        """She was stuck repeating herself: the answer from what she had worked out until then, without thinking.
+        -> (text, finish reason)"""
         system = self.think_system(question, lang)
         msgs = [{"role": "system", "content": system},
                 {"role": "user", "content": becky_think.FROM_NOTES % (question, thought[-6000:])}]
-        resp = self._post_chat(msgs, 0.1, 120, self.timeout)
-        return (resp.get("message") or {}).get("content", "")
+        resp = self._post_chat(msgs, 0.1, NUM_PREDICT, self.timeout)
+        return (resp.get("message") or {}).get("content", ""), "length" if was_cut(resp) else "stop"
 
     def think_system(self, question, lang):
         now = self.tasks.now() if self.tasks is not None else None
@@ -944,8 +1378,8 @@ class Becky:
         t1 = time.time()
         try:
             with self.model_lock:
-                resp = self._post_chat(becky_follow.messages(before, question, lang), 0, 80, min(self.timeout, 15))
-            full = becky_follow.parse_rewrite((resp.get("message") or {}).get("content", ""), question, before, why)
+                resp = self._post_chat(becky_follow.messages(before, question, lang), 0, 120, min(self.timeout, 15))
+            full = None if was_cut(resp) else becky_follow.parse_rewrite((resp.get("message") or {}).get("content", ""), question, before, why)
             if full and becky_think is not None:
                 full = becky_think.fix_name(full)
         except Exception as exc:  # noqa - the question then goes on as it was asked
@@ -1030,7 +1464,7 @@ class Becky:
                 resp = self._post_chat(msgs, self.temperature, self.TALK_PREDICT, self.timeout)
                 model_ms = int((time.time() - t1) * 1000)
             raw = (resp.get("message") or {}).get("content", "")
-            answer = clean_spoken(raw) or (becky_pt.REFUSAL_PT if lang == "pt" else REFUSAL)
+            answer = clean_spoken(raw, cut=was_cut(resp)) or (becky_pt.REFUSAL_PT if lang == "pt" else REFUSAL)
             result.update({"answer": becky_pt.fix_numbers(answer) if lang == "pt" else answer, "raw": raw, "guard": [],
                            "turns_before": len(history) // 2, "eval_count": resp.get("eval_count"),
                            "ms": {"model": model_ms, "total": int((time.time() - t0) * 1000)}})
@@ -1151,7 +1585,7 @@ class Becky:
                                        self.temperature, self.num_predict, self.timeout)
                 model_ms = int((time.time() - t1) * 1000)
             raw = (resp.get("message") or {}).get("content", "")
-            answer, actions = guard_answer(question, becky_think.ABOUT, raw, open_=True, lang=lang)
+            answer, actions = guard_answer(question, becky_think.ABOUT, raw, open_=True, lang=lang, cut=was_cut(resp))
             if lang == "pt" and answer == REFUSAL:
                 answer = becky_pt.REFUSAL_PT
             result.update({"answer": answer, "raw": raw, "guard": actions,
@@ -1172,15 +1606,15 @@ class Becky:
                 raw, thought, why = self.call_thinking(question, lang, cancelled)
                 repeating = why == "repeating"
                 if repeating:
-                    raw, why = self.answer_from_notes(question, lang, thought), "stop"
+                    raw, why = self.answer_from_notes(question, lang, thought)
                 model_ms = int((time.time() - t1) * 1000)
             if why in ("cancelled", "timeout") or not raw.strip():
                 result.update({"ok": why == "cancelled", "answer": becky_think.FAILED[lang], "guard": [why]})
             else:
                 if self.talk is not None and self.talk.chatting():     # "I don't know what you need it for, but ..." stays whole
-                    answer, actions = clean_spoken(raw) or REFUSAL, []
+                    answer, actions = clean_spoken(raw, cut=why == "length") or REFUSAL, []
                 else:
-                    answer, actions = guard_answer(question, "", raw, open_=True, lang=lang)
+                    answer, actions = guard_answer(question, "", raw, open_=True, lang=lang, cut=why == "length")
                 if lang == "pt":
                     answer = becky_pt.REFUSAL_PT if answer == REFUSAL else becky_pt.fix_numbers(answer)
                 result.update({"answer": answer, "raw": raw, "guard": actions})
@@ -1501,7 +1935,8 @@ class Becky:
                 resp = self.call_model(user_message, system=OPEN_PROMPT if open_route else None)
                 model_ms = int((time.time() - t1) * 1000)
             raw = (resp.get("message") or {}).get("content", "")
-            answer, actions = guard_answer(question, facts_text, raw, wiki=bool(wiki_hit), open_=open_route)
+            answer, actions = guard_answer(question, facts_text, raw, wiki=bool(wiki_hit), open_=open_route,
+                                           cut=was_cut(resp))
             if proposal_thread is not None:
                 proposal_thread.join(timeout=15)
                 p_ans, p_title = proposal.get("res") or (None, None)
@@ -1517,7 +1952,7 @@ class Becky:
                         with self.model_lock:
                             resp2 = self.call_model((question + " " + facts2).strip())
                         raw2 = (resp2.get("message") or {}).get("content", "")
-                        answer2, actions2 = guard_answer(question, facts2, raw2, wiki=True, open_=False)
+                        answer2, actions2 = guard_answer(question, facts2, raw2, wiki=True, open_=False, cut=was_cut(resp2))
                         model_ms += int((time.time() - t3) * 1000)
                         print("[cross] %r: Becky said %r, the model %r; with %r added: %r" % (
                             question, answer, p_ans, hit2.get("extra") or hit2["title"], answer2), file=sys.stderr)
@@ -1537,7 +1972,7 @@ class Becky:
                 resp2 = self.call_model(question, system=OPEN_PROMPT, num_predict=min(self.num_predict, RETRY_NUM_PREDICT))
                 model_ms += int((time.time() - t2) * 1000)
                 raw2 = (resp2.get("message") or {}).get("content", "")
-                answer2, actions2 = guard_answer(question, "", raw2, open_=True)
+                answer2, actions2 = guard_answer(question, "", raw2, open_=True, cut=was_cut(resp2))
                 print("[open] %r: the article did not answer; the model alone says %r" % (question, answer2), file=sys.stderr)
                 if answer2 != REFUSAL:
                     answer, raw, actions, resp = answer2, raw2, actions + ["retry_open"] + actions2, resp2
@@ -1560,11 +1995,13 @@ class Becky:
         try:
             with self.model_lock:
                 t1 = time.time()
-                resp = self.call_model(question, system=becky_pt.QUESTION_TRANSLATE_SYSTEM, num_predict=60,
+                resp = self.call_model(question, system=becky_pt.QUESTION_TRANSLATE_SYSTEM, num_predict=120,
                                        timeout=min(self.timeout, 15))
                 ms = int((time.time() - t1) * 1000)
         except Exception as exc:
             return None, 0, ["error(%s)" % type(exc).__name__]
+        if was_cut(resp):                # half a question is worse than the English one
+            return None, ms, ["token_limit"]
         raw = (resp.get("message") or {}).get("content", "")
         return becky_pt.parse_question_translation(raw, question, why), ms, why
 
@@ -1722,14 +2159,16 @@ class Becky:
                 resp = self.call_model(user_message, system=system)
                 model_ms = int((time.time() - t1) * 1000)
             raw = (resp.get("message") or {}).get("content", "")
-            answer, actions = guard_answer(question, facts_text, raw, wiki=bool(wiki_hit), open_=open_route, lang="pt")
+            answer, actions = guard_answer(question, facts_text, raw, wiki=bool(wiki_hit), open_=open_route, lang="pt",
+                                           cut=was_cut(resp))
             if answer == REFUSAL and wiki_hit and self.open_knowledge:
                 t2 = time.time()
                 resp2 = self.call_model(question + P.ANSWER_SUFFIX, system=OPEN_PROMPT,
                                         num_predict=min(self.num_predict, RETRY_NUM_PREDICT))
                 model_ms += int((time.time() - t2) * 1000)
                 raw2 = (resp2.get("message") or {}).get("content", "")
-                answer2, actions2 = guard_answer(question, "", raw2, open_=True, lang="pt")
+                answer2, actions2 = guard_answer(question, "", raw2, open_=True, lang="pt",
+                                                 cut=was_cut(resp2))
                 if answer2 != REFUSAL:
                     answer, raw, actions, resp = answer2, raw2, actions + ["retry_open"] + actions2, resp2
                     result["route"] = "open-retry"
@@ -1771,7 +2210,10 @@ class Becky:
                                            num_predict=60 * len(lines) + 40, timeout=min(self.timeout, 40))
                     ms = int((time.time() - t1) * 1000)
                 raw = (resp.get("message") or {}).get("content", "")
-                translated = P.parse_translation(raw, len(lines), lines, why)
+                if was_cut(resp):        # the last headline is not whole: the English lines are read
+                    why.append("token_limit")
+                else:
+                    translated = P.parse_translation(raw, len(lines), lines, why)
             except Exception as exc:
                 print("[pt news] translation failed: %s: %s" % (type(exc).__name__, exc), file=sys.stderr)
         text = P.news_pt(lines, credit, age_h, self.tasks.news_max_age_h, translated)
@@ -1802,6 +2244,12 @@ class Becky:
         line = dict(result)
         if self.wifi:
             line["wifi"] = self.wifi
+        if self.mic:
+            line["mic"] = self.mic
+        if self.link:
+            line["link"] = self.link
+        if self.power:
+            line["power"] = self.power
         line["time"] = time.strftime("%Y-%m-%d %H:%M:%S")
         with self.log_lock:
             with open(self.log_path, "a", encoding="utf-8") as f:
@@ -1832,8 +2280,30 @@ class Becky:
 # HTTP
 # ----------------------------------------------------------------------------
 def make_handler(becky):
+    live_limit = LineLimit(burst=20)     # after the wake word the robot sends about ten in 3 s
+    load_comparison = LoadComparison()
+
     class Handler(BaseHTTPRequestHandler):
+        def setup(self):
+            """On battery the robot opens its next connection in advance (firmware 1.6.2.15). If it loses its power, the thread
+            that waits here ends after about two minutes."""
+            super().setup()
+            try:
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+                for option, value in ((socket.TCP_KEEPIDLE, 60), (socket.TCP_KEEPINTVL, 15), (socket.TCP_KEEPCNT, 4)):
+                    self.connection.setsockopt(socket.IPPROTO_TCP, option, value)
+            except OSError:
+                pass
+
+        def handle(self):
+            try:
+                super().handle()
+            except OSError as exc:
+                if exc.errno != errno.EHOSTUNREACH:     # that is the vanished robot: no traceback in the journal
+                    raise
+
         server_version = "BeckyServer/0.2"
+        got = ()                         # reports of this request that are in the journal now (X-Becky-Got)
 
         def _send(self, code, body, content_type="application/json; charset=utf-8", extra_headers=None):
             data = body if isinstance(body, bytes) else body.encode("utf-8")
@@ -1842,6 +2312,8 @@ def make_handler(becky):
             self.send_header("Content-Length", str(len(data)))
             for k, v in (extra_headers or {}).items():
                 self.send_header(k, v)
+            if self.got:
+                self.send_header("X-Becky-Got", ", ".join(self.got))
             self.end_headers()
             self.wfile.write(data)
 
@@ -1853,10 +2325,27 @@ def make_handler(becky):
                 self._speech_stream()
                 return
             if self.path.split("?")[0] == "/health":
+                self._restarts()
                 self._send(200, json.dumps({"ok": True, "model": becky.model, "warming": becky.warming,
                                             "ollama_reachable": becky.ollama_reachable()}))
+            elif self.path == "/power":
+                self._live_power()
             else:
                 self._send(404, json.dumps({"error": "use POST /ask or GET /health"}))
+
+        def _live_power(self):
+            """The robot on its battery: one line in the journal. No model, no other work: it comes every 2 s."""
+            report = parse_live(self.headers.get("X-Becky-Live"))
+            if not report:
+                self._send(400, "")
+                return
+            load = parse_load(self.headers.get("X-Becky-Load"))
+            lost = live_limit.take()
+            if lost is not None:
+                print("[power] %s%s" % (live_text(report), " (%d lines left out)" % lost if lost else ""), file=sys.stderr, flush=True)
+                for line in load_comparison.add(load) if load else ():
+                    print("[power] " + line, file=sys.stderr, flush=True)
+            self._send(204, "")
 
         def _wifi(self):
             """The robot's signal strength (X-Becky-Wifi), written to the log; None from older firmware."""
@@ -1864,6 +2353,19 @@ def make_handler(becky):
             if wifi:
                 print("[wifi] %s: %s" % (self.path.split("?")[0], wifi_text(wifi)), file=sys.stderr)
             return wifi
+
+        def _restarts(self):
+            """The robot's restarts and crashes (firmware 1.6.2.12), written to the journal. Each comes until the answer
+            confirms it in X-Becky-Got; one that cannot be read is confirmed too, it would never get better."""
+            self.got = []
+            for name, parse, text in (("Restart", parse_restart, restart_text), ("Crash", parse_crash, crash_text),
+                                      ("Regs", parse_regs, regs_text)):
+                value = self.headers.get("X-Becky-" + name)
+                if value:
+                    report = parse(value)
+                    print("[power] %s" % (text(report) if report else "a %s report that cannot be read (%d characters)" % (
+                        name.lower(), len(value))), file=sys.stderr, flush=True)
+                    self.got.append(name.lower())
 
         def _radio_stream(self):
             """Raw 16 kHz mono 16-bit PCM of the current station, until the device closes the connection."""
@@ -1906,17 +2408,41 @@ def make_handler(becky):
 
         def _speech_stream(self):
             """Raw 16 kHz mono 16-bit PCM of the last Portuguese answer in Becky's own voice (becky_speech), sent
-            sentence by sentence as the TTS service makes them; the stream ends with the answer."""
+            sentence by sentence as the TTS service makes them; the stream ends with the answer.
+            ?job=7&from=81920 (firmware 1.6.2.13): the connection broke, send the rest of that answer from this byte on.
+            Such firmware says X-Becky-Resume: 1 and learns the number from X-Becky-Job."""
             speech = becky.speech
+            again = re.fullmatch(r"job=([0-9]{1,9})&from=([0-9]{1,9})", self.path.partition("?")[2])
+            if again:
+                self._speech_line()
+                number = int(again.group(1))
+                if speech is None or not speech.resume(number, int(again.group(2)), self.wfile.write, sock=self.connection,
+                                                       accepted=lambda: self._speech_headers(number)):
+                    self._send(404, json.dumps({"error": "that answer is over"}))
+                self.close_connection = True
+                return
             job = speech.take() if speech is not None else None
             if job is None:
                 self._send(404, json.dumps({"error": "no speech waiting"}))
                 return
+            resumable = self.headers.get("X-Becky-Resume") == "1"
+            self._speech_headers(job.id if resumable else None)
+            self._speech_line()
+            wifi = self._wifi()
+            speech.stream(job, self.wfile.write, note=", " + wifi_text(wifi) if wifi else "", sock=self.connection,
+                          resumable=resumable)
+            self.close_connection = True
+
+        def _speech_headers(self, job_id):
             self.send_response(200)
+            if job_id is not None:
+                self.send_header("X-Becky-Job", str(job_id))
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Connection", "close")
             self.end_headers()
+
+        def _speech_line(self):
             try:
                 self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, becky_speech.SEND_BUFFER)
@@ -1925,9 +2451,6 @@ def make_handler(becky):
             except OSError:
                 pass
             becky_speech.quick_resend(self.connection)
-            wifi = self._wifi()
-            speech.stream(job, self.wfile.write, note=", " + wifi_text(wifi) if wifi else "")
-            self.close_connection = True
 
         def _reply_text(self, result, extra=None):
             """The plain-text answer for the firmware; an action (radio) travels in a header: X-Becky-Action: radio_play.
@@ -1959,7 +2482,10 @@ def make_handler(becky):
             if n > 4 * 1024 * 1024:
                 self._send(413, json.dumps({"error": "audio too long"}))
                 return
+            t_read = time.time()
             pcm = self.rfile.read(n) if n else b""
+            if time.time() - t_read >= 2.0:          # a gap in the radio can also fall into a question
+                print("[link] the question took %.1f s to arrive (%d KB)" % (time.time() - t_read, len(pcm) // 1024), file=sys.stderr)
             if hearing is None:
                 self._send(503, json.dumps({"error": "the tower's ears are off (--asr-url)"}))
                 return
@@ -1986,7 +2512,7 @@ def make_handler(becky):
             except Exception as exc:
                 print("[ears] ASR failed: %s: %s" % (type(exc).__name__, exc), file=sys.stderr)
                 hearing.save_clip(pcm, {"heard": None, "error": str(exc), "module_text": module_text,
-                                        "facts": facts}, rate)
+                                        "facts": facts, **({"mic": becky.mic} if becky.mic else {})}, rate)
                 self._send(503, json.dumps({"error": "ASR failed: %s" % type(exc).__name__}))
                 return
             text = becky_hearing.clean_heard(heard.get("text"))
@@ -2006,6 +2532,8 @@ def make_handler(becky):
             meta = {"heard": text, "raw": heard.get("text"), "lang": lang, "lang_prob": heard.get("lang_prob"),
                     "asr_ms": heard.get("ms"), "model": heard.get("model"), "module_text": module_text,
                     "wifi": becky.wifi, "facts": facts}   # what the device sent with the question (sensors, GPS)
+            if becky.mic:
+                meta["mic"] = becky.mic
             print("[ears] %d ms, %s (p=%s): %r%s" % (heard.get("ms", 0), lang, heard.get("lang_prob"), text,
                                                    "   module heard %r" % module_text if module_text else ""),
                   file=sys.stderr)
@@ -2029,6 +2557,16 @@ def make_handler(becky):
         def do_POST(self):
             path = self.path.split("?")[0]
             becky.wifi = self._wifi()
+            becky.mic = parse_mic(self.headers.get("X-Becky-Mic")) if path == "/ask_audio" else None
+            if becky.mic:
+                print("[mic] %s" % mic_text(becky.mic), file=sys.stderr)
+            becky.link = parse_link(self.headers.get("X-Becky-Link"))
+            if becky.link:
+                print("[link] %s" % (link_text(becky.link) or becky.link), file=sys.stderr)
+            self._restarts()
+            becky.power = parse_power(self.headers.get("X-Becky-Power"))
+            if becky.power:
+                print("[power] %s" % power_text(becky.power), file=sys.stderr)
             if path == "/ask_audio":
                 self._ask_audio()
                 return
@@ -2050,6 +2588,10 @@ def make_handler(becky):
                 self._reply_text(result)
             else:
                 self._send(200, json.dumps(result, ensure_ascii=False))
+
+        def log_request(self, code="-", size="-"):
+            if code != 204 or self.path != "/power":     # that one has its own line
+                super().log_request(code, size)
 
         def log_message(self, fmt, *args):
             sys.stderr.write("[http] %s - %s\n" % (self.address_string(), fmt % args))
@@ -2106,8 +2648,8 @@ def main():
     ap.add_argument("--prompt-file", default="", help="use this system prompt instead of the built-in v4 (a new 1000-question test run is required after any prompt change)")
     ap.add_argument("--temperature", type=float, default=0.0,
                     help="sampling temperature (0.0 since prompt v4; the 1000-question runs 1-2 used the old default 0.3)")
-    ap.add_argument("--num-predict", type=int, default=45,
-                    help="answer token cap (45 since prompt v4; the old default was 60; the retry uses at most 40)")
+    ap.add_argument("--num-predict", type=int, default=NUM_PREDICT,
+                    help="answer token cap, only against a model that does not stop (default %(default)s; 45 until 2026-12-30)")
     ap.add_argument("--timeout", type=int, default=30)
     ap.add_argument("--calendar", default="~/becky/calendar.txt", help="calendar text file")
     ap.add_argument("--news", default="~/becky/news.txt", help="headlines text file (fetch_news.py)")

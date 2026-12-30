@@ -632,8 +632,8 @@ class BackendSmokeTests(unittest.TestCase):
 
     def test_new_defaults(self):
         b = bs.Becky("m", "http://x", "p")
-        self.assertEqual((b.temperature, b.num_predict, b.backend), (0.0, 45, "ollama"))
-        self.assertEqual(bs.RETRY_NUM_PREDICT, 40)
+        self.assertEqual((b.temperature, b.num_predict, b.backend), (0.0, 160, "ollama"))
+        self.assertEqual(bs.RETRY_NUM_PREDICT, 160)
 
     def test_ollama_payload(self):
         RecordingModelServer.replies = ["Berlin."]
@@ -641,7 +641,7 @@ class BackendSmokeTests(unittest.TestCase):
         self.assertEqual(resp["message"]["content"], "Berlin.")
         path, body = self.posts()[0]
         self.assertEqual(path, "/api/chat")
-        self.assertEqual(body["options"], {"temperature": 0.0, "num_predict": 45})
+        self.assertEqual(body["options"], {"temperature": 0.0, "num_predict": 160})
         self.assertIs(body["think"], False)
         self.assertEqual(body["keep_alive"], -1)
         self.assertNotIn("max_tokens", body)
@@ -653,7 +653,7 @@ class BackendSmokeTests(unittest.TestCase):
         self.assertEqual(resp["eval_count"], 7)
         path, body = self.posts()[0]
         self.assertEqual(path, "/v1/chat/completions")
-        self.assertEqual((body["temperature"], body["max_tokens"]), (0.0, 45))
+        self.assertEqual((body["temperature"], body["max_tokens"]), (0.0, 160))
         self.assertEqual(body["reasoning_effort"], "none")
         self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": False})
         self.assertNotIn("options", body)
@@ -704,14 +704,14 @@ class BackendSmokeTests(unittest.TestCase):
         key = "max_tokens" if backend == "openai" else None
         return [(b[key] if key else b["options"]["num_predict"]) for p, b in posts], posts
 
-    def test_retry_payload_is_capped_at_40_ollama(self):
+    def test_retry_payload_ollama(self):
         sizes, posts = self._retry_sizes("ollama")
-        self.assertEqual(sizes, [45, 40])
+        self.assertEqual(sizes, [160, 160])
         self.assertEqual(posts[1][1]["messages"][0]["content"], bs.OPEN_PROMPT)
 
-    def test_retry_payload_is_capped_at_40_openai(self):
+    def test_retry_payload_openai(self):
         sizes, posts = self._retry_sizes("openai")
-        self.assertEqual(sizes, [45, 40])
+        self.assertEqual(sizes, [160, 160])
         self.assertEqual(posts[1][1]["messages"][0]["content"], bs.OPEN_PROMPT)
 
     def test_retry_never_raises_a_small_cap(self):

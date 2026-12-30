@@ -358,6 +358,7 @@ def split_sentences(text):
     for a in _ABBREV:
         protected = re.sub(r"\b%s\." % re.escape(a), a.replace(".", "<D>") + "<D>", protected)
     protected = re.sub(r"\b([A-Z])\.", r"\1<D>", protected)         # initials: Albert E. Einstein
+    protected = re.sub(r"\b([1-3])\.(?=\s+(?:Bundesliga|Liga|FC|FSV)\b)", r"\1<D>", protected)      # '1. FC Köln'
     parts = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9\"'])", protected)
     return [p.replace("<D>", ".").strip() for p in parts if p.strip()]
 

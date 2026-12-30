@@ -56,6 +56,102 @@ def tcp_retransmits():
         return None
 
 
+class TcpWatch:
+    """What the kernel saw on one connection while a piece waited for the network (2026-12-29: gaps of 10 and 20 s with a good
+    signal and no Wi-Fi loss in the router's log). A thread reads TCP_INFO five times a second; it changes nothing.
+      0 packets back   nothing came through from the robot at all: radio, or the robot's Wi-Fi stopped
+      packets back, little accepted   the robot answers but loses most of what it gets: a bad channel, or no buffers free
+      window 0         the robot's program did not read: its download code or its sound buffer"""
+    STEP_S = 0.2
+    # name: (offset, format) in struct tcp_info of linux/tcp.h; the kernel only ever adds fields at the end
+    FIELDS = {"silent_ms": (56, "=I"), "rtt_us": (68, "=I"), "resends": (100, "=I"), "accepted": (120, "=Q"),
+              "back": (140, "=I"), "window": (228, "=I")}
+
+    def __init__(self, sock):
+        self.sock, self.lock, self.since, self.samples, self.best = sock, threading.Lock(), None, [], None
+        self.stop = threading.Event()
+        self.first = self.read()
+        self.thread = None
+        if self.first is not None:
+            self.thread = threading.Thread(target=self._run, daemon=True)
+            self.thread.start()
+
+    def read(self):
+        try:
+            raw = self.sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 256)
+            return {k: struct.unpack_from(f, raw, o)[0] for k, (o, f) in self.FIELDS.items()}
+        except (OSError, struct.error, AttributeError, ValueError):
+            return None                  # another system, an older kernel or a closed connection: no details
+
+    def _run(self):
+        while not self.stop.wait(self.STEP_S):
+            with self.lock:
+                if self.since is not None:
+                    now = self.read()
+                    if now:
+                        self.samples.append(now)
+
+    def begin(self):
+        with self.lock:
+            self.since, self.samples = time.time(), []
+
+    def end(self):
+        with self.lock:
+            took, self.since = time.time() - self.since, None
+            if len(self.samples) > 1 and took > (self.best[0] if self.best else 0.0):
+                self.best = (took, self.samples)
+            self.samples = []
+
+    def close(self):
+        """Stops the thread. Returns the text for the log line, or ""."""
+        self.stop.set()
+        if self.thread is None:
+            return ""
+        self.thread.join(2.0)
+        last = self.read()
+        text = ", resends on this connection: %d" % (last["resends"] - self.first["resends"]) if last else ""
+        if self.best and self.best[0] >= 1.0:
+            a, b = self.best[1][0], self.best[1][-1]
+            text += ("; in the longest wait: %d resends, %d packets back from the robot, %d bytes accepted, its window %d to %d "
+                     "bytes, longest silence %.1f s" % (
+                         b["resends"] - a["resends"], b["back"] - a["back"], b["accepted"] - a["accepted"],
+                         min(s["window"] for s in self.best[1]), max(s["window"] for s in self.best[1]),
+                         max(s["silent_ms"] for s in self.best[1]) / 1000.0))
+        return text
+
+
+class _Line:
+    """The connection that an answer goes out on, and how much of the answer (its first pos bytes) went into it. After a Wi-Fi
+    loss the robot has a new one: its old connection cannot live on, the robot gives up its address for a moment."""
+
+    def __init__(self, write, sock=None, pos=0, resumed=False):
+        self.write, self.sock, self.pos, self.resumed = write, sock, pos, resumed
+        self.watch = TcpWatch(sock) if sock is not None else None
+
+    def send(self, record, piece_bytes):
+        """Everything of record that has not gone out yet; more than one piece only after a reconnect, then not in one burst."""
+        while self.pos < len(record):
+            piece = bytes(record[self.pos:self.pos + (piece_bytes if self.resumed and piece_bytes else len(record))])
+            if self.watch:
+                self.watch.begin()
+            try:
+                self.write(piece)
+            finally:
+                if self.watch:
+                    self.watch.end()
+            self.pos += len(piece)
+            if self.pos < len(record):
+                time.sleep(0.01)
+
+    def close(self):
+        """Ends a connection that has been replaced: a send that waits on it stops at once."""
+        if self.sock is not None:
+            try:
+                self.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
 def _silence(ms):
     return b"\x00\x00" * (SAMPLE_RATE * ms // 1000)
 
@@ -120,6 +216,10 @@ class SpeechJob:
         self.lead = list(chunks)         # start_open(): the sentences said before the wait
         self.open = False                # start_open(): more text follows later (finish)
         self.more = queue.Queue()        # the later text, or None
+        self.record = bytearray()        # all that was sent, for a robot that comes back after a Wi-Fi loss
+        self.cond = threading.Condition()     # guards line and finished
+        self.line = None                 # the _Line it goes out on
+        self.finished = False            # stream() is over
 
 
 class Speech:
@@ -294,22 +394,84 @@ class Speech:
             job.streamed = True
             return job
 
+    # How long an answer waits for the robot after its connection broke. The old connection only breaks here once the robot is
+    # back in the Wi-Fi, and then it asks at once; without a word from it this is a touch, which ends the answer.
+    RESUME_WAIT_S = 5.0
+
+    def resume(self, job_id, offset, write, sock=None, accepted=None):
+        """The robot lost its connection in the middle of job job_id and has the first offset bytes: sends the rest over the new
+        one. False if there is no such answer (any more). Returns when the answer is over. accepted() is called before the first byte."""
+        with self._lock:
+            job = self._job
+        if job is None or job.id != job_id or not job.streamed or job.cancel.is_set():
+            return False
+        with job.cond:
+            if job.line is None or not 0 <= offset <= len(job.record):
+                return False
+            if accepted:
+                accepted()
+            old, line = job.line, _Line(write, sock, offset, resumed=True)
+            self.log("job %d: the robot is back on a new connection and goes on at %.1f s of the sound; %.1f KB go out again" % (
+                job.id, offset / float(BYTES_PER_SEC), max(0, old.pos - offset) / 1024.0))
+            finished = job.finished
+            if not finished:
+                job.line = line
+                job.cond.notify_all()
+        if finished:                     # all was sent before the loss, but not all arrived
+            try:
+                line.send(job.record, self.piece_bytes)
+            except (OSError, ValueError):
+                pass
+            if line.watch:
+                line.watch.close()
+            return True
+        old.close()
+        with job.cond:                   # stream() does the sending
+            job.cond.wait_for(lambda: job.finished or job.line is not line)
+        return True
+
     @staticmethod
     def marker(kind):
         """14 inaudible samples that tell the StackChan where in the audio she thinks (speech_markers.h in the firmware):
         1 = "let me think" starts, 2 = she has said it, 3 = the answer starts. Written whole, on a sample boundary."""
         return struct.pack("<14h", 3, -1, 4, -1, 5, -9, 2, -6, 5, -3, 5, -8, kind, -kind)
 
-    def stream(self, job, write, note=""):
+    def stream(self, job, write, note="", sock=None, resumable=False):
         """Writes the job's PCM as each sentence becomes ready. Returns the number of audio bytes written.
-        If the listener goes away (touch on the device), the rest of the job is cancelled."""
+        If the listener goes away (touch on the device), the rest of the job is cancelled.
+        sock: the connection behind write, for the details of a stall in the log (TcpWatch).
+        resumable: the robot can come back for the rest on a new connection (resume()), firmware 1.6.2.13."""
         t_open = time.time()
-        send, stuck = write, [0.0]       # the longest time one piece had to wait for the network
+        stuck, notes = [0.0], []         # the longest time one piece had to wait for the network
+        with job.cond:
+            line = job.line = _Line(write, sock)
+
+        def deliver():
+            """Sends what has not gone out yet, over a new connection if the old one breaks and the robot comes back."""
+            nonlocal line
+            t = time.time()
+            try:
+                while True:
+                    with job.cond:
+                        if job.line is not line:
+                            notes.append(line.watch.close() if line.watch else "")
+                            line = job.line
+                            clock[0], clock[1] = time.time(), out[0]     # no burst to make up for the gap
+                    try:
+                        line.send(job.record, self.piece_bytes)
+                        return
+                    except (OSError, ValueError):        # ValueError: its file is closed already
+                        with job.cond:
+                            back = resumable and job.cond.wait_for(
+                                lambda: job.line is not line or job.cancel.is_set(), self.RESUME_WAIT_S)
+                            if not back or job.line is line:
+                                raise BrokenPipeError("the listener is gone")
+            finally:
+                stuck[0] = max(stuck[0], time.time() - t)
 
         def write(data):
-            t = time.time()
-            send(data)
-            stuck[0] = max(stuck[0], time.time() - t)
+            job.record += data
+            deliver()
         clock = [t_open, 0]              # the pacing counts from here: a time, and the bytes written until then
         retrans0 = tcp_retransmits()
         sent = 0
@@ -380,10 +542,21 @@ class Speech:
                 paced(pcm)
                 sent += len(pcm)
                 first = False
+            while True:                  # a robot that came back just now still needs the rest
+                deliver()
+                with job.cond:
+                    if job.line is line:
+                        job.finished = True
+                        break
         except (BrokenPipeError, ConnectionResetError, OSError):
             job.cancel.set()
             self.log("job %d: the device stopped listening" % job.id)
+        finally:
+            with job.cond:
+                job.finished = True
+                job.cond.notify_all()
         retrans1 = tcp_retransmits()
+        note += "".join(notes) + (line.watch.close() if line.watch else "")
         self.log("job %d streamed: %.1f s of speech in %.1f s (stream opened %d ms after the answer, paced %.1fx, "
                  "TCP resends on the tower during it: %s, longest wait for the network %.1f s%s)"
                  % (job.id, sent / float(BYTES_PER_SEC), time.time() - t_open, int((t_open - job.t0) * 1000), self.pace,
